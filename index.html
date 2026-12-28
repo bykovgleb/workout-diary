@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Тренировки">
-<link rel="icon" id="favicon-link" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+<link rel="icon" id="favicon-link" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏋️</text></svg>">
 <link rel="apple-touch-icon" id="apple-icon-link" href="">
 <link rel="manifest" id="manifest-link" href="">
 <title>Дневник тренировок</title>
@@ -40,7 +40,6 @@
   .set-row.done input { border-color: #22c55e; background: #0f1f16; }
   .confirm-set-btn { padding: 0.55rem 0; border: none; border-radius: 8px; background: #22c55e; color: #fff; font-weight: bold; cursor: pointer; visibility: hidden; opacity: 0; transition: opacity 0.15s; }
   .confirm-set-btn.visible { visibility: visible; opacity: 1; }
-  .set-row.done .confirm-set-btn { background: #16a34a; }
   .hint { font-size: 0.8rem; color: #8a92a0; margin-bottom: 0.5rem; min-height: 1em; }
   .btn { padding: 0.6rem 1rem; border: none; border-radius: 8px; cursor: pointer; background: #3b82f6; color: white; }
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -115,6 +114,8 @@ const SUPABASE_URL = 'https://pqftsndxcqxebbihllej.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_hwqf952J5QMMyn00OlVkyA_b6gcdq1r';
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+const APP_ICON = '🏋️';
+
 const EXERCISES = {
   chest:      ['Жим штанги лёжа', 'Жим гантелей лёжа', 'Брусья'],
   back:       ['Тяга штанги к поясу', 'Подтягивания', 'Тяга гантели к поясу'],
@@ -126,25 +127,20 @@ const EXERCISES = {
 const SETS = { chest: 3, back: 3, legs: 3, biceps: 2, shoulders: 2, triceps: 2 };
 const GROUP_NAMES = { chest: 'Грудь', back: 'Спина', legs: 'Ноги', biceps: 'Бицепс', shoulders: 'Плечи', triceps: 'Трицепс' };
 const WEEK_NAMES = ['Лёгкая', 'Средняя', 'Тяжёлая'];
-const ICONS = ['🐱','🐶','🐻','🦊','🐼','🐸','🦁','🐯','🐨','🐰','🐹','🐮','🏋️','💪'];
 
 function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
-
-// Жёсткий цикл по количеству завершённых тренировок
 function getCycleInfo(completedCount, daysPerWeek) {
   const weekType = Math.floor(completedCount / daysPerWeek) % 3;
   const trainingNumber = (completedCount % daysPerWeek) + 1;
   return { weekType, trainingNumber, weekName: WEEK_NAMES[weekType] };
 }
-
 function repRange(wt, sets) {
   const heavy = wt === 2;
   return sets === 3 ? (heavy ? '6–8' : '8–10') : (heavy ? '10–12' : '12–16');
 }
-
 function buildTemplate(profile, completedCount) {
   const { weekType: wt, trainingNumber, weekName } = getCycleInfo(completedCount, profile.days_per_week);
   const groups = [
@@ -169,24 +165,10 @@ function buildTemplate(profile, completedCount) {
   };
 }
 
-const state = { user: null, profile: null, restInterval: null, restRemaining: 0, currentTab: null };
+const state = { user: null, profile: null, restInterval: null, restRemaining: 0, currentTab: null, workoutDraft: null };
 let pendingDays = null;
 const $ = (s) => document.querySelector(s);
 
-// ===== ИКОНКА =====
-function getIconEmoji() {
-  try {
-    const key = 'icon_' + (state.user?.id || 'anon');
-    return localStorage.getItem(key) || '🐱';
-  } catch(e) { return '🐱'; }
-}
-function setIconEmoji(emoji) {
-  try {
-    const key = 'icon_' + (state.user?.id || 'anon');
-    localStorage.setItem(key, emoji);
-  } catch(e) {}
-  applyIcon(emoji);
-}
 function makeIconPng(emoji, size) {
   const canvas = document.createElement('canvas');
   canvas.width = size; canvas.height = size;
@@ -199,7 +181,8 @@ function makeIconPng(emoji, size) {
   ctx.fillText(emoji, size/2, size/2 + size*0.02);
   return canvas.toDataURL('image/png');
 }
-function applyIcon(emoji) {
+function applyIcon() {
+  const emoji = APP_ICON;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#0f1115"/><text x="50" y="55" font-size="70" text-anchor="middle" dominant-baseline="central">${emoji}</text></svg>`;
   const fav = document.getElementById('favicon-link');
   if (fav) fav.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
@@ -222,9 +205,60 @@ function applyIcon(emoji) {
   const mlink = document.getElementById('manifest-link');
   if (mlink) mlink.href = 'data:application/manifest+json;charset=utf-8,' + encodeURIComponent(JSON.stringify(manifest));
 }
-applyIcon(getIconEmoji());
+applyIcon();
 
-// ===== ЗВУК И ТАЙМЕР ОТДЫХА =====
+function draftKey() { return 'draft_' + (state.user?.id || 'anon'); }
+function defaultDraft(template) {
+  const blocks = {};
+  for (const b of template.blocks) {
+    blocks[b.muscle] = {
+      skipped: false,
+      exercise: null,
+      rows: Array.from({length: b.sets}, () => ({ reps: '', weight: '', done: false }))
+    };
+  }
+  return {
+    date: template.date,
+    week_type: template.week_type,
+    training_number: template.training_number,
+    days_per_week: template.days_per_week,
+    blocks
+  };
+}
+function loadDraft(template) {
+  try {
+    const raw = localStorage.getItem(draftKey());
+    if (raw) {
+      const d = JSON.parse(raw);
+      if (d && d.date === template.date &&
+          d.week_type === template.week_type &&
+          d.training_number === template.training_number &&
+          d.days_per_week === template.days_per_week &&
+          d.blocks) {
+        for (const b of template.blocks) {
+          if (!d.blocks[b.muscle] || !Array.isArray(d.blocks[b.muscle].rows)) {
+            const def = defaultDraft(template);
+            d.blocks[b.muscle] = def.blocks[b.muscle];
+          }
+          while (d.blocks[b.muscle].rows.length < b.sets) {
+            d.blocks[b.muscle].rows.push({ reps: '', weight: '', done: false });
+          }
+        }
+        return d;
+      }
+    }
+  } catch(e) {}
+  return defaultDraft(template);
+}
+function saveDraft() {
+  if (!state.workoutDraft) return;
+  try { localStorage.setItem(draftKey(), JSON.stringify(state.workoutDraft)); } catch(e) {}
+}
+function clearDraft() {
+  state.workoutDraft = null;
+  try { localStorage.removeItem(draftKey()); } catch(e) {}
+}
+
 function playBeep() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -278,7 +312,6 @@ $('#rest-add').onclick = () => {
 };
 $('#rest-stop').onclick = () => stopRestTimer();
 
-// ===== АВТОРИЗАЦИЯ =====
 let authMode = 'signin';
 $('#switch-mode').onclick = () => {
   authMode = authMode === 'signin' ? 'signup' : 'signin';
@@ -315,7 +348,6 @@ async function loadProfileAndShow() {
     profile = data; pendingDays = null;
   }
   state.profile = profile;
-  applyIcon(getIconEmoji());
   $('#auth-screen').classList.add('hidden');
   $('#app').classList.remove('hidden');
   showTab('workout');
@@ -329,7 +361,7 @@ async function loadProfileAndShow() {
 supabase.auth.onAuthStateChange((event, session) => {
   if (event === 'SIGNED_IN' && session && !state.profile) { state.user = session.user; loadProfileAndShow(); }
   if (event === 'SIGNED_OUT') {
-    state.user = null; state.profile = null;
+    state.user = null; state.profile = null; state.workoutDraft = null;
     stopRestTimer();
     $('#auth-screen').classList.remove('hidden');
     $('#app').classList.add('hidden');
@@ -376,6 +408,9 @@ async function renderWorkout() {
   const view = $('#view');
   const lastExMap = await getLastExercisePerGroup();
 
+  state.workoutDraft = loadDraft(template);
+  const draft = state.workoutDraft;
+
   let html = `
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem; flex-wrap:wrap; gap:0.5rem;">
@@ -389,21 +424,25 @@ async function renderWorkout() {
     </div>`;
 
   for (const block of template.blocks) {
-    const pre = lastExMap[block.muscle] && block.options.includes(lastExMap[block.muscle])
-      ? lastExMap[block.muscle] : block.options[0];
+    const m = block.muscle;
+    const pre = lastExMap[m] && block.options.includes(lastExMap[m]) ? lastExMap[m] : block.options[0];
+    const savedEx = draft.blocks[m].exercise;
+    const selEx = savedEx && block.options.includes(savedEx) ? savedEx : pre;
+    draft.blocks[m].exercise = selEx;
+
     html += `
-      <div class="block" data-block="${block.muscle}">
+      <div class="block" data-block="${m}">
         <div class="block-head">
           <h3>${block.name} <span style="font-weight:400; color:#667; font-size:0.85rem;">· ${block.sets}×${block.reps}</span></h3>
           <button type="button" class="btn ghost skip-btn">Пропустить</button>
         </div>
         <div class="block-body">
-          <select data-exercise="${block.muscle}">
-            ${block.options.map(o => `<option ${o === pre ? 'selected' : ''}>${o}</option>`).join('')}
+          <select data-exercise="${m}">
+            ${block.options.map(o => `<option ${o === selEx ? 'selected' : ''}>${o}</option>`).join('')}
           </select>
-          <div class="hint" data-hint="${block.muscle}"></div>
+          <div class="hint" data-hint="${m}"></div>
           ${Array.from({length: block.sets}, (_, i) => `
-            <div class="set-row" data-muscle="${block.muscle}" data-idx="${i}">
+            <div class="set-row" data-muscle="${m}" data-idx="${i}">
               <span style="color:#667; text-align:center;">${i+1}</span>
               <input type="number" placeholder="повторы" min="1" data-reps inputmode="numeric">
               <input type="number" placeholder="кг" step="any" min="0" data-weight inputmode="decimal">
@@ -428,40 +467,14 @@ async function renderWorkout() {
 
   view.innerHTML = html;
 
-  view.querySelectorAll('.block').forEach(blockEl => {
-    const skipBtn = blockEl.querySelector('.skip-btn');
-    const unskipBtn = blockEl.querySelector('.unskip-btn');
-    const body = blockEl.querySelector('.block-body');
-    const note = blockEl.querySelector('.skipped-note');
-    skipBtn.onclick = () => {
-      blockEl.classList.add('skipped');
-      blockEl.dataset.skipped = '1';
-      body.classList.add('hidden');
-      note.classList.remove('hidden');
-      skipBtn.classList.add('hidden');
-    };
-    unskipBtn.onclick = () => {
-      blockEl.classList.remove('skipped');
-      delete blockEl.dataset.skipped;
-      body.classList.remove('hidden');
-      note.classList.add('hidden');
-      skipBtn.classList.remove('hidden');
-    };
-  });
-
-  const updateHints = async (muscle, clearInputs) => {
+  const updateHints = async (muscle) => {
     const select = view.querySelector(`select[data-exercise="${muscle}"]`);
     const hintEl = view.querySelector(`[data-hint="${muscle}"]`);
+    if (!select || !hintEl) return;
     const last = await getLastSetForExercise(select.value);
     view.querySelectorAll(`.set-row[data-muscle="${muscle}"]`).forEach(row => {
       const r = row.querySelector('[data-reps]');
       const w = row.querySelector('[data-weight]');
-      const btn = row.querySelector('.confirm-set-btn');
-      if (clearInputs) {
-        r.value = ''; w.value = '';
-        row.classList.remove('done');
-        btn.classList.remove('visible');
-      }
       r.placeholder = last && last.reps != null ? String(last.reps) : 'повторы';
       w.placeholder = last && last.weight_kg != null ? String(last.weight_kg) : 'кг';
     });
@@ -469,30 +482,94 @@ async function renderWorkout() {
       ? `В прошлый раз: ${last.reps ?? '—'}×${last.weight_kg ?? '—'} кг`
       : 'Новое упражнение';
   };
+
   for (const block of template.blocks) {
-    await updateHints(block.muscle, false);
-    view.querySelector(`select[data-exercise="${block.muscle}"]`).onchange = () => updateHints(block.muscle, true);
-  }
+    const m = block.muscle;
+    const blkEl = view.querySelector(`.block[data-block="${m}"]`);
+    const select = view.querySelector(`select[data-exercise="${m}"]`);
+    const skipBtn = blkEl.querySelector('.skip-btn');
+    const unskipBtn = blkEl.querySelector('.unskip-btn');
+    const body = blkEl.querySelector('.block-body');
+    const note = blkEl.querySelector('.skipped-note');
 
-  view.querySelectorAll('.set-row').forEach(row => {
-    const repsInput = row.querySelector('[data-reps]');
-    const weightInput = row.querySelector('[data-weight]');
-    const confirmBtn = row.querySelector('.confirm-set-btn');
+    select.value = draft.blocks[m].exercise;
+    await updateHints(m);
 
-    const checkFilled = () => {
-      const ok = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
-      confirmBtn.classList.toggle('visible', ok);
-      if (!ok) row.classList.remove('done');
-    };
-    repsInput.addEventListener('input', checkFilled);
-    weightInput.addEventListener('input', checkFilled);
+    draft.blocks[m].rows.forEach((r, i) => {
+      const row = view.querySelector(`.set-row[data-muscle="${m}"][data-idx="${i}"]`);
+      if (!row) return;
+      const repsInput = row.querySelector('[data-reps]');
+      const weightInput = row.querySelector('[data-weight]');
+      const confirmBtn = row.querySelector('.confirm-set-btn');
+      repsInput.value = r.reps || '';
+      weightInput.value = r.weight || '';
+      const filled = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
+      // если уже подтверждён — зелёная строка и без кнопки ✓
+      row.classList.toggle('done', !!r.done);
+      confirmBtn.classList.toggle('visible', filled && !r.done);
 
-    confirmBtn.addEventListener('click', () => {
-      if (repsInput.value.trim() === '' || weightInput.value.trim() === '') return;
-      row.classList.add('done');
-      startRestTimer(template.rest_seconds);
+      const checkFilled = () => {
+        const isFilled = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
+        // изменение значений в подтверждённой строке снимает подтверждение
+        if (row.classList.contains('done')) {
+          row.classList.remove('done');
+          draft.blocks[m].rows[i].done = false;
+        }
+        confirmBtn.classList.toggle('visible', isFilled);
+        draft.blocks[m].rows[i].reps = repsInput.value;
+        draft.blocks[m].rows[i].weight = weightInput.value;
+        saveDraft();
+      };
+      repsInput.addEventListener('input', checkFilled);
+      weightInput.addEventListener('input', checkFilled);
+
+      confirmBtn.addEventListener('click', () => {
+        if (repsInput.value.trim() === '' || weightInput.value.trim() === '') return;
+        row.classList.add('done');
+        draft.blocks[m].rows[i].done = true;
+        draft.blocks[m].rows[i].reps = repsInput.value;
+        draft.blocks[m].rows[i].weight = weightInput.value;
+        confirmBtn.classList.remove('visible'); // галочка исчезает
+        saveDraft();
+        startRestTimer(template.rest_seconds);
+      });
     });
-  });
+
+    select.onchange = async () => {
+      draft.blocks[m].exercise = select.value;
+      draft.blocks[m].rows.forEach(r => { r.reps = ''; r.weight = ''; r.done = false; });
+      view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach(row => {
+        row.querySelector('[data-reps]').value = '';
+        row.querySelector('[data-weight]').value = '';
+        row.classList.remove('done');
+        row.querySelector('.confirm-set-btn').classList.remove('visible');
+      });
+      saveDraft();
+      await updateHints(m);
+    };
+
+    const applySkipped = (skipped) => {
+      draft.blocks[m].skipped = skipped;
+      if (skipped) {
+        blkEl.classList.add('skipped');
+        blkEl.dataset.skipped = '1';
+        body.classList.add('hidden');
+        note.classList.remove('hidden');
+        skipBtn.classList.add('hidden');
+      } else {
+        blkEl.classList.remove('skipped');
+        delete blkEl.dataset.skipped;
+        body.classList.remove('hidden');
+        note.classList.add('hidden');
+        skipBtn.classList.remove('hidden');
+      }
+      saveDraft();
+    };
+    skipBtn.onclick = () => applySkipped(true);
+    unskipBtn.onclick = () => applySkipped(false);
+
+    if (draft.blocks[m].skipped) applySkipped(true);
+  }
 
   $('#timer-btn').onclick = () => startRestTimer(template.rest_seconds);
 
@@ -507,18 +584,18 @@ async function renderWorkout() {
 
     const setsToInsert = [];
     for (const block of template.blocks) {
-      const blockEl = view.querySelector(`.block[data-block="${block.muscle}"]`);
-      if (blockEl && blockEl.classList.contains('skipped')) continue;
-      const select = view.querySelector(`select[data-exercise="${block.muscle}"]`);
-      view.querySelectorAll(`.set-row[data-muscle="${block.muscle}"]`).forEach((row, i) => {
+      const m = block.muscle;
+      if (draft.blocks[m].skipped) continue;
+      const select = view.querySelector(`select[data-exercise="${m}"]`);
+      view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
         const reps = row.querySelector('[data-reps]').value;
         const weight = row.querySelector('[data-weight]').value;
         setsToInsert.push({
-          workout_id: workout.id, muscle_group: block.muscle, exercise: select.value,
+          workout_id: workout.id, muscle_group: m, exercise: select.value,
           set_number: i + 1,
           reps: reps ? parseInt(reps) : null,
           weight_kg: weight ? parseFloat(weight) : null,
-          done: row.classList.contains('done') || (!!reps && !!weight),
+          done: row.classList.contains('done'),
         });
       });
     }
@@ -528,8 +605,8 @@ async function renderWorkout() {
     }
 
     stopRestTimer();
+    clearDraft();
 
-    // Показываем, какая тренировка следующая
     const newCount = await getCompletedWorkoutCount();
     const nextInfo = getCycleInfo(newCount, state.profile.days_per_week);
     alert(`Тренировка сохранена!\nСледующая: ${nextInfo.weekName} неделя · тренировка ${nextInfo.trainingNumber}/${state.profile.days_per_week}`);
@@ -667,7 +744,6 @@ async function renderORM() {
 async function renderProfile() {
   const view = $('#view');
   const p = state.profile;
-  const currentIcon = getIconEmoji();
   const completedCount = await getCompletedWorkoutCount();
   const info = getCycleInfo(completedCount, p.days_per_week);
 
@@ -692,26 +768,8 @@ async function renderProfile() {
           Следующая: <strong>${info.weekName} неделя · тренировка ${info.trainingNumber}/${p.days_per_week}</strong>
         </div>
       </div>
-      <div class="form-row">
-        <label>Иконка приложения</label>
-        <div id="icon-picker" style="display:flex; flex-wrap:wrap; gap:0.4rem;">
-          ${ICONS.map(e => `<button type="button" class="icon-choice" data-emoji="${e}" style="font-size:1.5rem; padding:0.3rem 0.6rem; border-radius:8px; border:1px solid ${e===currentIcon?'#3b82f6':'#2a3240'}; background:${e===currentIcon?'#1e293b':'transparent'}; cursor:pointer;">${e}</button>`).join('')}
-        </div>
-      </div>
       <button class="btn" id="p-save" style="width:100%;">Сохранить</button>
     </div>`;
-
-  view.querySelectorAll('.icon-choice').forEach(btn => {
-    btn.onclick = () => {
-      const emoji = btn.dataset.emoji;
-      setIconEmoji(emoji);
-      view.querySelectorAll('.icon-choice').forEach(b => {
-        const sel = b.dataset.emoji === emoji;
-        b.style.borderColor = sel ? '#3b82f6' : '#2a3240';
-        b.style.background = sel ? '#1e293b' : 'transparent';
-      });
-    };
-  });
 
   $('#p-save').onclick = async () => {
     const days = parseInt($('#p-days').value);
