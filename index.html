@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-title" content="Тренировки">
 <link rel="icon" id="favicon-link" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏋️</text></svg>">
 <link rel="apple-touch-icon" id="apple-icon-link" href="">
-<link rel="manifest" id="manifest-link" href="">
+<link rel="manifest" href="manifest.json">
 <title>Дневник тренировок</title>
 <style>
   :root { color-scheme: dark; }
@@ -199,6 +199,29 @@ const state = { user: null, profile: null, restInterval: null, restRemaining: 0,
 let pendingDays = null;
 const $ = (s) => document.querySelector(s);
 
+// ==== УСТАНОВКА PWA ====
+let deferredPrompt = null;
+let installAvailable = false;
+
+function isStandaloneMode() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  installAvailable = true;
+  if (state.currentTab === 'profile' && state.user) renderProfile();
+});
+window.addEventListener('appinstalled', () => {
+  deferredPrompt = null;
+  installAvailable = false;
+  if (state.currentTab === 'profile' && state.user) renderProfile();
+});
+
 function lcGet(key, fallback=null) {
   try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
   catch(e) { return fallback; }
@@ -262,31 +285,15 @@ function makeIconPng(emoji, size) {
   ctx.fillText(emoji, size/2, size/2 + size*0.02);
   return canvas.toDataURL('image/png');
 }
-function applyIcon() {
+function applyFaviconAndAppleTouch() {
   const emoji = APP_ICON;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#0f1115"/><text x="50" y="55" font-size="70" text-anchor="middle" dominant-baseline="central">${emoji}</text></svg>`;
   const fav = document.getElementById('favicon-link');
   if (fav) fav.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
   const apple = document.getElementById('apple-icon-link');
   if (apple) apple.href = makeIconPng(emoji, 180);
-  const png192 = makeIconPng(emoji, 192);
-  const png512 = makeIconPng(emoji, 512);
-  const manifest = {
-    name: 'Дневник тренировок',
-    short_name: 'Тренировки',
-    start_url: '.',
-    display: 'standalone',
-    background_color: '#0f1115',
-    theme_color: '#0f1115',
-    icons: [
-      { src: png192, sizes: '192x192', type: 'image/png' },
-      { src: png512, sizes: '512x512', type: 'image/png' }
-    ]
-  };
-  const mlink = document.getElementById('manifest-link');
-  if (mlink) mlink.href = 'data:application/manifest+json;charset=utf-8,' + encodeURIComponent(JSON.stringify(manifest));
 }
-applyIcon();
+applyFaviconAndAppleTouch();
 
 function draftKey() { return 'draft_' + (state.user?.id || 'anon'); }
 function defaultDraft(template) {
@@ -1038,6 +1045,33 @@ async function renderProfile() {
 
   let tempCycle = [...cycle];
 
+  let installBlockHtml = '';
+  if (!isStandaloneMode()) {
+    if (installAvailable) {
+      installBlockHtml = `
+        <button class="btn" id="install-btn" style="width:100%;">📲 Установить на главный экран</button>
+        <div style="font-size:0.75rem; color:#8a92a0; margin-top:0.5rem;">
+          После установки приложение откроется как обычное — без адресной строки, с иконкой на рабочем столе, работает офлайн.
+        </div>`;
+    } else if (isIOS()) {
+      installBlockHtml = `
+        <div style="font-size:0.9rem; color:#aab; margin-bottom:0.5rem;">
+          В Safari нажми <strong>«Поделиться»</strong> (квадрат со стрелкой вверх) → <strong>«На экран „Домой“»</strong> → <strong>«Добавить»</strong>.
+        </div>
+        <div style="font-size:0.75rem; color:#8a92a0;">
+          После добавления появится иконка на рабочем столе, приложение откроется без адресной строки и будет работать офлайн.
+        </div>`;
+    } else {
+      installBlockHtml = `
+        <div style="font-size:0.9rem; color:#aab; margin-bottom:0.5rem;">
+          Открой это приложение в <strong>Chrome</strong> или <strong>Edge</strong> (Android) — там появится кнопка «Установить». В Firefox на Android можно добавить через меню → «Добавить на главный экран» (но без режима приложения).
+        </div>
+        <div style="font-size:0.75rem; color:#8a92a0;">
+          На iPhone — открой в Safari → «Поделиться» → «На экран „Домой“».
+        </div>`;
+    }
+  }
+
   view.innerHTML = `
     <div class="card">
       <h2>Профиль</h2>
@@ -1075,6 +1109,8 @@ async function renderProfile() {
         <button class="btn" id="cycle-save" style="flex:1;">Сохранить цикл</button>
       </div>
     </div>
+
+    ${installBlockHtml ? `<div class="card"><h2>Установить приложение</h2>${installBlockHtml}</div>` : ''}
 
     <div class="card">
       <h2>Сброс</h2>
@@ -1193,6 +1229,24 @@ async function renderProfile() {
   $('#logout-btn').onclick = () => {
     if (confirm('Выйти из аккаунта?')) supabase.auth.signOut();
   };
+
+  const installBtn = $('#install-btn');
+  if (installBtn) {
+    installBtn.onclick = async () => {
+      if (!deferredPrompt) {
+        alert('Установка недоступна. Открой сайт в Chrome (Android) или Safari (iPhone).');
+        return;
+      }
+      deferredPrompt.prompt();
+      const { outcome } = await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      installAvailable = false;
+      if (outcome === 'accepted') {
+        // приложение установлено
+      }
+      renderProfile();
+    };
+  }
 }
 
 })();
