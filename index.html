@@ -141,21 +141,28 @@ const EXERCISES = {
 const SETS = { chest: 3, back: 3, legs: 3, biceps: 2, shoulders: 2, triceps: 2 };
 const GROUP_NAMES = { chest: 'Грудь', back: 'Спина', legs: 'Ноги', biceps: 'Бицепс', shoulders: 'Плечи', triceps: 'Трицепс' };
 const WEEK_NAMES = ['Лёгкая', 'Средняя', 'Тяжёлая'];
-const EFFORT_HINTS = [
-  '1–2 повтора в запас',
-  '1 повтор в запас или в отказ',
-  'В отказ'
-];
+const EFFORT_HINTS = ['1–2 повтора в запас', '1 повтор в запас или в отказ', 'В отказ'];
 const DEFAULT_CYCLES = { 2: [1, 2], 3: [0, 1, 2] };
 
+// ==== Утилиты ====
+function withTimeout(promise, ms = 2500) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; reject(new Error('timeout')); }
+    }, ms);
+    promise.then(
+      (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
+      (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } }
+    );
+  });
+}
 function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 function getCycle(profile) {
-  if (profile.cycle_config && Array.isArray(profile.cycle_config) && profile.cycle_config.length) {
-    return profile.cycle_config;
-  }
+  if (profile.cycle_config && Array.isArray(profile.cycle_config) && profile.cycle_config.length) return profile.cycle_config;
   return DEFAULT_CYCLES[profile.days_per_week] || [0, 1, 2];
 }
 function getCycleInfo(completedCount, daysPerWeek, cycle) {
@@ -181,13 +188,9 @@ function buildTemplate(profile, completedCount) {
     { key: 'triceps',   name: 'Трицепс', options: EXERCISES.triceps },
   ];
   return {
-    date: todayStr(),
-    week_type: wt,
-    week_name: weekName,
-    training_number: trainingNumber,
-    days_per_week: profile.days_per_week,
-    rest_seconds: 120,
-    effort_hint: EFFORT_HINTS[wt],
+    date: todayStr(), week_type: wt, week_name: weekName,
+    training_number: trainingNumber, days_per_week: profile.days_per_week,
+    rest_seconds: 120, effort_hint: EFFORT_HINTS[wt],
     blocks: groups.map(g => ({
       muscle: g.key, name: g.name, options: g.options,
       sets: SETS[g.key], reps: repRange(wt, SETS[g.key]),
@@ -202,14 +205,12 @@ const $ = (s) => document.querySelector(s);
 // ==== УСТАНОВКА PWA ====
 let deferredPrompt = null;
 let installAvailable = false;
-
 function isStandaloneMode() {
   return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
 }
 function isIOS() {
   return /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
 }
-
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   deferredPrompt = e;
@@ -222,9 +223,9 @@ window.addEventListener('appinstalled', () => {
   if (state.currentTab === 'profile' && state.user) renderProfile();
 });
 
+// ==== ЛОКАЛЬНЫЙ КЭШ ====
 function lcGet(key, fallback=null) {
-  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
-  catch(e) { return fallback; }
+  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch(e) { return fallback; }
 }
 function lcSet(key, val) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch(e) {}
@@ -233,9 +234,7 @@ function pendingKey() { return 'pending_' + (state.user?.id || 'anon'); }
 function getPending() { return lcGet(pendingKey(), []); }
 function setPending(arr) { lcSet(pendingKey(), arr); }
 function addPending(item) { const arr = getPending(); arr.push(item); setPending(arr); }
-function getPendingWorkouts() {
-  return getPending().filter(p => p.type === 'workout' || (p.workout && p.sets));
-}
+function getPendingWorkouts() { return getPending().filter(p => p.type === 'workout' || (p.workout && p.sets)); }
 
 async function syncPending() {
   const arr = getPending();
@@ -245,19 +244,19 @@ async function syncPending() {
   for (const item of arr) {
     try {
       if (item.type === 'measurement') {
-        const { error } = await supabase.from('measurements').insert(item.measurement);
+        const { error } = await withTimeout(supabase.from('measurements').insert(item.measurement), 3000);
         if (error) throw error;
       } else if (item.type === 'orm') {
-        const { error } = await supabase.from('one_rep_max').insert(item.orm);
+        const { error } = await withTimeout(supabase.from('one_rep_max').insert(item.orm), 3000);
         if (error) throw error;
       } else {
         const payload = item.workout || item;
-        const { data: workout, error: wErr } = await supabase.from('workouts').insert(payload).select().single();
+        const { data: workout, error: wErr } = await withTimeout(supabase.from('workouts').insert(payload).select().single(), 3000);
         if (wErr) throw wErr;
         const setsArr = item.sets || [];
         if (setsArr.length) {
           const setsWithId = setsArr.map(s => ({ ...s, workout_id: workout.id }));
-          const { error: sErr } = await supabase.from('sets').insert(setsWithId);
+          const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 3000);
           if (sErr) {
             await supabase.from('workouts').delete().eq('id', workout.id);
             throw sErr;
@@ -265,14 +264,13 @@ async function syncPending() {
         }
       }
       synced++;
-    } catch (e) {
-      remaining.push(item);
-    }
+    } catch (e) { remaining.push(item); }
   }
   setPending(remaining);
   return synced;
 }
 
+// ==== ИКОНКА ====
 function makeIconPng(emoji, size) {
   const canvas = document.createElement('canvas');
   canvas.width = size; canvas.height = size;
@@ -280,12 +278,11 @@ function makeIconPng(emoji, size) {
   ctx.fillStyle = '#0f1115';
   ctx.fillRect(0, 0, size, size);
   ctx.font = `${Math.floor(size*0.62)}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText(emoji, size/2, size/2 + size*0.02);
   return canvas.toDataURL('image/png');
 }
-function applyFaviconAndAppleTouch() {
+function applyIcon() {
   const emoji = APP_ICON;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#0f1115"/><text x="50" y="55" font-size="70" text-anchor="middle" dominant-baseline="central">${emoji}</text></svg>`;
   const fav = document.getElementById('favicon-link');
@@ -293,16 +290,14 @@ function applyFaviconAndAppleTouch() {
   const apple = document.getElementById('apple-icon-link');
   if (apple) apple.href = makeIconPng(emoji, 180);
 }
-applyFaviconAndAppleTouch();
+applyIcon();
 
+// ==== ЧЕРНОВИК ====
 function draftKey() { return 'draft_' + (state.user?.id || 'anon'); }
 function defaultDraft(template) {
   const blocks = {};
   for (const b of template.blocks) {
-    blocks[b.muscle] = {
-      skipped: false, exercise: null,
-      rows: Array.from({length: b.sets}, () => ({ reps: '', weight: '', done: false }))
-    };
+    blocks[b.muscle] = { skipped: false, exercise: null, rows: Array.from({length: b.sets}, () => ({ reps: '', weight: '', done: false })) };
   }
   return { date: template.date, week_type: template.week_type, training_number: template.training_number, days_per_week: template.days_per_week, blocks };
 }
@@ -314,9 +309,7 @@ function loadDraft(template) {
       if (d && d.date === template.date && d.week_type === template.week_type &&
           d.training_number === template.training_number && d.days_per_week === template.days_per_week && d.blocks) {
         for (const b of template.blocks) {
-          if (!d.blocks[b.muscle] || !Array.isArray(d.blocks[b.muscle].rows)) {
-            d.blocks[b.muscle] = defaultDraft(template).blocks[b.muscle];
-          }
+          if (!d.blocks[b.muscle] || !Array.isArray(d.blocks[b.muscle].rows)) d.blocks[b.muscle] = defaultDraft(template).blocks[b.muscle];
           while (d.blocks[b.muscle].rows.length < b.sets) d.blocks[b.muscle].rows.push({ reps: '', weight: '', done: false });
         }
         return d;
@@ -328,11 +321,11 @@ function loadDraft(template) {
 function saveDraft() { if (!state.workoutDraft) return; try { localStorage.setItem(draftKey(), JSON.stringify(state.workoutDraft)); } catch(e) {} }
 function clearDraft() { state.workoutDraft = null; try { localStorage.removeItem(draftKey()); } catch(e) {} }
 
+// ==== ТАЙМЕР ОТДЫХА ====
 function playBeep() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
+    const osc = ctx.createOscillator(); const gain = ctx.createGain();
     osc.connect(gain); gain.connect(ctx.destination);
     osc.frequency.value = 880;
     gain.gain.setValueAtTime(0.25, ctx.currentTime);
@@ -368,6 +361,7 @@ function startRestTimer(seconds = 120) {
 $('#rest-add').onclick = () => { if (state.restInterval) { state.restRemaining += 30; renderRestTime(); } };
 $('#rest-stop').onclick = () => stopRestTimer();
 
+// ==== АВТОРИЗАЦИЯ ====
 let authMode = 'signin';
 $('#switch-mode').onclick = () => {
   authMode = authMode === 'signin' ? 'signup' : 'signin';
@@ -392,7 +386,8 @@ $('#signin-btn').onclick = async () => {
 async function loadProfileAndShow() {
   let profile = lcGet('profile_' + state.user.id, null);
   try {
-    const { data, error } = await supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle();
+    const { data, error } = await withTimeout(
+      supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle(), 2500);
     if (error) throw error;
     profile = data;
   } catch(e) {}
@@ -400,7 +395,8 @@ async function loadProfileAndShow() {
     const days = pendingDays ?? 3;
     const newProfile = { id: state.user.id, name: state.user.email.split('@')[0], days_per_week: days, is_friend: false, cycle_offset: 0, cycle_config: null };
     try {
-      const { data, error } = await supabase.from('profiles').insert(newProfile).select().single();
+      const { data, error } = await withTimeout(
+        supabase.from('profiles').insert(newProfile).select().single(), 2500);
       if (!error && data) profile = data;
     } catch(e) {}
     profile = profile || newProfile;
@@ -419,7 +415,7 @@ async function loadProfileAndShow() {
 
 (async () => {
   try {
-    const { data: { session } } = await supabase.auth.getSession();
+    const { data: { session } } = await withTimeout(supabase.auth.getSession(), 2000);
     if (session) { state.user = session.user; loadProfileAndShow(); }
     else { $('#loading-screen').classList.add('hidden'); $('#auth-screen').classList.remove('hidden'); }
   } catch(e) {
@@ -440,9 +436,7 @@ supabase.auth.onAuthStateChange((event, session) => {
 });
 
 window.addEventListener('online', () => {
-  if (state.user) syncPending().then(n => {
-    if (n > 0 && state.currentTab) showTab(state.currentTab);
-  });
+  if (state.user) syncPending().then(n => { if (n > 0 && state.currentTab) showTab(state.currentTab); });
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.user && getPending().length) syncPending();
@@ -457,14 +451,13 @@ function showTab(name) {
   tabs[name]();
 }
 
+// ==== ДАННЫЕ ====
 async function getCompletedWorkoutCountRaw() {
-  const { count, error } = await supabase.from('workouts')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', state.user.id).eq('completed', true);
+  const { count, error } = await withTimeout(
+    supabase.from('workouts').select('*', { count: 'exact', head: true }).eq('user_id', state.user.id).eq('completed', true), 2500);
   if (error) throw error;
   return count || 0;
 }
-
 async function getCompletedWorkoutCount() {
   const pendingCount = getPendingWorkouts().length;
   const cacheKey = 'count_' + state.user.id;
@@ -477,36 +470,27 @@ async function getCompletedWorkoutCount() {
     return Math.max(0, lcGet(cacheKey, 0) - offset) + pendingCount;
   }
 }
-
 async function getLastExercisePerGroup() {
   const cacheKey = 'lastex_' + state.user.id;
   try {
-    const { data, error } = await supabase.from('sets')
-      .select('muscle_group, exercise, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
+    const { data, error } = await withTimeout(
+      supabase.from('sets').select('muscle_group, exercise, created_at').order('created_at', { ascending: false }).limit(200), 2500);
     if (error) throw error;
     const map = {};
-    for (const s of data || []) {
-      if (!map[s.muscle_group]) map[s.muscle_group] = s.exercise;
-    }
+    for (const s of data || []) { if (!map[s.muscle_group]) map[s.muscle_group] = s.exercise; }
     lcSet(cacheKey, map);
     return map;
   } catch (e) {
     return lcGet(cacheKey, {});
   }
 }
-
 async function getRecentWorkoutsOfType(weekType, limit=15) {
   const cacheKey = 'recenttype_' + state.user.id + '_' + weekType;
   try {
-    const { data, error } = await supabase.from('workouts')
-      .select('id, created_at')
-      .eq('user_id', state.user.id)
-      .eq('week_type', weekType)
-      .eq('completed', true)
-      .order('created_at', { ascending: false })
-      .limit(limit);
+    const { data, error } = await withTimeout(
+      supabase.from('workouts').select('id, created_at')
+        .eq('user_id', state.user.id).eq('week_type', weekType).eq('completed', true)
+        .order('created_at', { ascending: false }).limit(limit), 2500);
     if (error) throw error;
     lcSet(cacheKey, data || []);
     return data || [];
@@ -514,21 +498,15 @@ async function getRecentWorkoutsOfType(weekType, limit=15) {
     return lcGet(cacheKey, []);
   }
 }
-
 async function getLastSetsForExercise(exercise, weekType, recentWorkouts) {
   const cacheKey = 'lastsets_' + state.user.id + '_' + weekType + '_' + exercise.replace(/[^a-zа-я0-9]/gi, '_');
   try {
     for (const w of recentWorkouts || []) {
-      const { data: sets, error } = await supabase.from('sets')
-        .select('set_number, reps, weight_kg')
-        .eq('workout_id', w.id)
-        .eq('exercise', exercise)
-        .order('set_number', { ascending: true });
+      const { data: sets, error } = await withTimeout(
+        supabase.from('sets').select('set_number, reps, weight_kg')
+          .eq('workout_id', w.id).eq('exercise', exercise).order('set_number', { ascending: true }), 2000);
       if (error) throw error;
-      if (sets && sets.length) {
-        lcSet(cacheKey, sets);
-        return sets;
-      }
+      if (sets && sets.length) { lcSet(cacheKey, sets); return sets; }
     }
     return lcGet(cacheKey, []);
   } catch (e) {
@@ -536,22 +514,23 @@ async function getLastSetsForExercise(exercise, weekType, recentWorkouts) {
   }
 }
 
+// ==== ТРЕНИРОВКА (быстрый рендер) ====
 async function renderWorkout() {
-  const completedCount = await getCompletedWorkoutCount();
-  const template = buildTemplate(state.profile, completedCount);
+  const cachedRawCount = lcGet('count_' + state.user.id, 0);
+  const offset = state.profile?.cycle_offset || 0;
+  const pendingCount = getPendingWorkouts().length;
+  const fastCount = Math.max(0, cachedRawCount - offset) + pendingCount;
+  const template = buildTemplate(state.profile, fastCount);
   const view = $('#view');
-  const lastExMap = await getLastExercisePerGroup();
-  const recentWorkouts = await getRecentWorkoutsOfType(template.week_type);
+  const lastExMap = lcGet('lastex_' + state.user.id, {});
 
   state.workoutDraft = loadDraft(template);
   const draft = state.workoutDraft;
 
   let html = '';
-  const pendingCount = getPending().length;
   if (pendingCount > 0) {
     html += `<div class="pending-banner">🔄 ${pendingCount} запис${pendingCount === 1 ? 'ь' : 'и'} ждёт отправки на сервер</div>`;
   }
-
   html += `
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem; flex-wrap:wrap; gap:0.5rem;">
@@ -606,27 +585,7 @@ async function renderWorkout() {
 
   view.innerHTML = html;
 
-  const updateHints = async (muscle) => {
-    const select = view.querySelector(`select[data-exercise="${muscle}"]`);
-    const hintEl = view.querySelector(`[data-hint="${muscle}"]`);
-    if (!select || !hintEl) return;
-    const lastSets = await getLastSetsForExercise(select.value, template.week_type, recentWorkouts);
-    const rows = view.querySelectorAll(`.set-row[data-muscle="${muscle}"]`);
-    rows.forEach((row, i) => {
-      const r = row.querySelector('[data-reps]');
-      const w = row.querySelector('[data-weight]');
-      const prev = lastSets[i];
-      r.placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
-      w.placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
-    });
-    const hasAny = lastSets.some(s => s.reps != null || s.weight_kg != null);
-    if (hasAny) {
-      hintEl.textContent = `В прошлый раз (${template.week_name.toLowerCase()}): ` + lastSets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ');
-    } else {
-      hintEl.textContent = 'Новое упражнение';
-    }
-  };
-
+  // Заполняем placeholder из кэша синхронно + применяем черновик + вешаем обработчики
   for (const block of template.blocks) {
     const m = block.muscle;
     const blkEl = view.querySelector(`.block[data-block="${m}"]`);
@@ -637,7 +596,20 @@ async function renderWorkout() {
     const note = blkEl.querySelector('.skipped-note');
 
     select.value = draft.blocks[m].exercise;
-    await updateHints(m);
+
+    // placeholder'ы из кэша
+    const exCacheKey = 'lastsets_' + state.user.id + '_' + template.week_type + '_' + draft.blocks[m].exercise.replace(/[^a-zа-я0-9]/gi, '_');
+    const cachedSets = lcGet(exCacheKey, []);
+    view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
+      const prev = cachedSets[i];
+      row.querySelector('[data-reps]').placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
+      row.querySelector('[data-weight]').placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
+    });
+    const hintEl = view.querySelector(`[data-hint="${m}"]`);
+    const hasAny = cachedSets.some(s => s.reps != null || s.weight_kg != null);
+    hintEl.textContent = hasAny
+      ? `В прошлый раз (${template.week_name.toLowerCase()}): ` + cachedSets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ')
+      : 'Новое упражнение';
 
     draft.blocks[m].rows.forEach((r, i) => {
       const row = view.querySelector(`.set-row[data-muscle="${m}"][data-idx="${i}"]`);
@@ -653,10 +625,7 @@ async function renderWorkout() {
 
       const checkFilled = () => {
         const isFilled = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
-        if (row.classList.contains('done')) {
-          row.classList.remove('done');
-          draft.blocks[m].rows[i].done = false;
-        }
+        if (row.classList.contains('done')) { row.classList.remove('done'); draft.blocks[m].rows[i].done = false; }
         confirmBtn.classList.toggle('visible', isFilled);
         draft.blocks[m].rows[i].reps = repsInput.value;
         draft.blocks[m].rows[i].weight = weightInput.value;
@@ -687,29 +656,22 @@ async function renderWorkout() {
         row.querySelector('.confirm-set-btn').classList.remove('visible');
       });
       saveDraft();
-      await updateHints(m);
+      await updateHintsForBlock(m, template.week_type, template.week_name);
     };
 
     const applySkipped = (skipped) => {
       draft.blocks[m].skipped = skipped;
       if (skipped) {
-        blkEl.classList.add('skipped');
-        blkEl.dataset.skipped = '1';
-        body.classList.add('hidden');
-        note.classList.remove('hidden');
-        skipBtn.classList.add('hidden');
+        blkEl.classList.add('skipped'); blkEl.dataset.skipped = '1';
+        body.classList.add('hidden'); note.classList.remove('hidden'); skipBtn.classList.add('hidden');
       } else {
-        blkEl.classList.remove('skipped');
-        delete blkEl.dataset.skipped;
-        body.classList.remove('hidden');
-        note.classList.add('hidden');
-        skipBtn.classList.remove('hidden');
+        blkEl.classList.remove('skipped'); delete blkEl.dataset.skipped;
+        body.classList.remove('hidden'); note.classList.add('hidden'); skipBtn.classList.remove('hidden');
       }
       saveDraft();
     };
     skipBtn.onclick = () => applySkipped(true);
     unskipBtn.onclick = () => applySkipped(false);
-
     if (draft.blocks[m].skipped) applySkipped(true);
   }
 
@@ -719,9 +681,7 @@ async function renderWorkout() {
     const btn = $('#save-workout');
     btn.disabled = true; btn.textContent = 'Сохранение...';
 
-    const workoutPayload = {
-      user_id: state.user.id, week_type: template.week_type, completed: true, date: template.date,
-    };
+    const workoutPayload = { user_id: state.user.id, week_type: template.week_type, completed: true, date: template.date };
     const setsPayload = [];
     for (const block of template.blocks) {
       const m = block.muscle;
@@ -743,23 +703,18 @@ async function renderWorkout() {
     let savedOnline = false;
     if (navigator.onLine) {
       try {
-        const { data: workout, error: wErr } = await supabase.from('workouts').insert(workoutPayload).select().single();
+        const { data: workout, error: wErr } = await withTimeout(
+          supabase.from('workouts').insert(workoutPayload).select().single(), 5000);
         if (wErr) throw wErr;
         if (setsPayload.length) {
           const setsWithId = setsPayload.map(s => ({ ...s, workout_id: workout.id }));
-          const { error: sErr } = await supabase.from('sets').insert(setsWithId);
-          if (sErr) {
-            await supabase.from('workouts').delete().eq('id', workout.id);
-            throw sErr;
-          }
+          const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 5000);
+          if (sErr) { await supabase.from('workouts').delete().eq('id', workout.id); throw sErr; }
         }
         savedOnline = true;
       } catch (e) {}
     }
-
-    if (!savedOnline) {
-      addPending({ type: 'workout', workout: workoutPayload, sets: setsPayload });
-    }
+    if (!savedOnline) addPending({ type: 'workout', workout: workoutPayload, sets: setsPayload });
 
     stopRestTimer();
     clearDraft();
@@ -774,52 +729,91 @@ async function renderWorkout() {
     }
     showTab('history');
   };
+
+  // Фоновая синхронизация: обновляем подсказки, когда придут свежие данные
+  syncWorkoutFresh(template, fastCount);
 }
 
+async function updateHintsForBlock(muscle, weekType, weekName) {
+  try {
+    const select = document.querySelector(`select[data-exercise="${muscle}"]`);
+    const hintEl = document.querySelector(`[data-hint="${muscle}"]`);
+    if (!select || !hintEl) return;
+    const recent = await getRecentWorkoutsOfType(weekType);
+    const lastSets = await getLastSetsForExercise(select.value, weekType, recent);
+    document.querySelectorAll(`.set-row[data-muscle="${muscle}"]`).forEach((row, i) => {
+      const r = row.querySelector('[data-reps]');
+      const w = row.querySelector('[data-weight]');
+      const prev = lastSets[i];
+      r.placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
+      w.placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
+    });
+    const hasAny = lastSets.some(s => s.reps != null || s.weight_kg != null);
+    hintEl.textContent = hasAny
+      ? `В прошлый раз (${weekName.toLowerCase()}): ` + lastSets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ')
+      : 'Новое упражнение';
+  } catch(e) {}
+}
+
+async function syncWorkoutFresh(template, fastCount) {
+  try {
+    const freshCount = await getCompletedWorkoutCount();
+    if (freshCount !== fastCount) {
+      // изменилось количество тренировок — перерисуем
+      if (state.currentTab === 'workout') renderWorkout();
+      return;
+    }
+    const freshRecent = await getRecentWorkoutsOfType(template.week_type);
+    for (const block of template.blocks) {
+      if (state.currentTab !== 'workout') return;
+      await updateHintsForBlock(block.muscle, template.week_type, template.week_name);
+    }
+  } catch(e) {}
+}
+
+// ==== ИСТОРИЯ ====
 async function renderHistory() {
   const view = $('#view');
-  let workouts = [];
-  const cacheKey = 'history_' + state.user.id;
+  let workouts = lcGet('history_' + state.user.id, []);
+  // мгновенный рендер из кэша
+  drawHistory(workouts);
   try {
-    const { data, error } = await supabase.from('workouts')
-      .select('id, date, week_type, completed, created_at').order('created_at', { ascending: false }).limit(50);
+    const { data, error } = await withTimeout(
+      supabase.from('workouts').select('id, date, week_type, completed, created_at')
+        .order('created_at', { ascending: false }).limit(50), 2500);
     if (error) throw error;
     workouts = data || [];
-    lcSet(cacheKey, workouts);
-  } catch (e) {
-    workouts = lcGet(cacheKey, []);
+    lcSet('history_' + state.user.id, workouts);
+    if (state.currentTab === 'history') drawHistory(workouts);
+  } catch(e) {}
+
+  function drawHistory(list) {
+    const pending = getPendingWorkouts();
+    let html = '';
+    if (pending.length) html += `<div class="pending-banner">🔄 ${pending.length} тренировк(и) ждёт синхронизации</div>`;
+    html += pending.map((p, idx) => `
+      <div class="workout-item" data-pending="1" data-idx="${idx}">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>${new Date(p.workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
+          <span class="week-badge week-${p.workout.week_type}">${WEEK_NAMES[p.workout.week_type]} · офлайн</span>
+        </div>
+      </div>`).join('');
+    html += list.map(w => `
+      <div class="workout-item" data-id="${w.id}">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>${new Date(w.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
+          <span class="week-badge week-${w.week_type}">${WEEK_NAMES[w.week_type]}</span>
+        </div>
+      </div>`).join('');
+    if (!html) { view.innerHTML = '<div class="empty">Тренировок пока нет</div>'; return; }
+    view.innerHTML = html;
+    view.querySelectorAll('.workout-item').forEach(el => {
+      el.onclick = () => {
+        if (el.dataset.pending) renderPendingWorkoutDetail(parseInt(el.dataset.idx));
+        else renderWorkoutDetail(el.dataset.id);
+      };
+    });
   }
-
-  const pending = getPendingWorkouts();
-  let html = '';
-  if (pending.length) {
-    html += `<div class="pending-banner">🔄 ${pending.length} тренировк(и) ждёт синхронизации</div>`;
-  }
-  html += pending.map((p, idx) => `
-    <div class="workout-item" data-pending="1" data-idx="${idx}">
-      <div style="display:flex; justify-content:space-between; align-items:center;">
-        <strong>${new Date(p.workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
-        <span class="week-badge week-${p.workout.week_type}">${WEEK_NAMES[p.workout.week_type]} · офлайн</span>
-      </div>
-    </div>`).join('');
-
-  html += workouts.map(w => `
-    <div class="workout-item" data-id="${w.id}">
-      <div style="display:flex; justify-content:space-between; align-items:center;">
-        <strong>${new Date(w.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
-        <span class="week-badge week-${w.week_type}">${WEEK_NAMES[w.week_type]}</span>
-      </div>
-    </div>`).join('');
-
-  if (!html) { view.innerHTML = '<div class="empty">Тренировок пока нет</div>'; return; }
-  view.innerHTML = html;
-
-  view.querySelectorAll('.workout-item').forEach(el => {
-    el.onclick = () => {
-      if (el.dataset.pending) renderPendingWorkoutDetail(parseInt(el.dataset.idx));
-      else renderWorkoutDetail(el.dataset.id);
-    };
-  });
 }
 
 function renderPendingWorkoutDetail(idx) {
@@ -849,12 +843,13 @@ async function renderWorkoutDetail(workoutId) {
   const view = $('#view');
   view.innerHTML = '<div class="empty">Загрузка...</div>';
   try {
-    const { data: workout, error } = await supabase.from('workouts').select('*').eq('id', workoutId).single();
+    const { data: workout, error } = await withTimeout(
+      supabase.from('workouts').select('*').eq('id', workoutId).single(), 2500);
     if (error) throw error;
-    const { data: sets } = await supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number');
+    const { data: sets } = await withTimeout(
+      supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number'), 2500);
     const byMuscle = {};
     for (const s of sets || []) (byMuscle[s.muscle_group] ||= []).push(s);
-
     let html = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button>
       <div class="card">
         <h2>${new Date(workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
@@ -873,151 +868,158 @@ async function renderWorkoutDetail(workoutId) {
   }
 }
 
+// ==== ЗАМЕРЫ ====
 async function renderMeasurements() {
   const view = $('#view');
-  let list = [];
+  let list = lcGet('measurements_' + state.user.id, []);
+  drawMeasurements(list);
   try {
-    const { data, error } = await supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50);
+    const { data, error } = await withTimeout(
+      supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50), 2500);
     if (error) throw error;
     list = data || [];
-  } catch (e) { list = []; }
+    lcSet('measurements_' + state.user.id, list);
+    if (state.currentTab === 'measurements') drawMeasurements(list);
+  } catch(e) {}
 
-  const fmt = (m) => [
-    m.weight_kg && `Вес: ${m.weight_kg}`, m.chest_cm && `Грудь: ${m.chest_cm}`,
-    m.waist_cm && `Талия: ${m.waist_cm}`, m.arms_cm && `Бицепс: ${m.arms_cm}`,
-    m.legs_cm && `Бедро: ${m.legs_cm}`, m.shoulders_cm && `Плечи: ${m.shoulders_cm}`,
-  ].filter(Boolean).join(' · ');
-
-  view.innerHTML = `
-    <div class="card">
-      <h2>Новый замер</h2>
-      <div class="form-row"><label>Дата</label><input type="date" id="m-date" value="${todayStr()}"></div>
-      <div class="row">
-        <div class="form-row"><label>Вес (кг)</label><input type="number" step="0.1" id="m-weight" inputmode="decimal"></div>
-        <div class="form-row"><label>Грудь (см)</label><input type="number" step="0.1" id="m-chest" inputmode="decimal"></div>
+  function drawMeasurements(arr) {
+    const fmt = (m) => [
+      m.weight_kg && `Вес: ${m.weight_kg}`, m.chest_cm && `Грудь: ${m.chest_cm}`,
+      m.waist_cm && `Талия: ${m.waist_cm}`, m.arms_cm && `Бицепс: ${m.arms_cm}`,
+      m.legs_cm && `Бедро: ${m.legs_cm}`, m.shoulders_cm && `Плечи: ${m.shoulders_cm}`,
+    ].filter(Boolean).join(' · ');
+    view.innerHTML = `
+      <div class="card">
+        <h2>Новый замер</h2>
+        <div class="form-row"><label>Дата</label><input type="date" id="m-date" value="${todayStr()}"></div>
+        <div class="row">
+          <div class="form-row"><label>Вес (кг)</label><input type="number" step="0.1" id="m-weight" inputmode="decimal"></div>
+          <div class="form-row"><label>Грудь (см)</label><input type="number" step="0.1" id="m-chest" inputmode="decimal"></div>
+        </div>
+        <div class="row">
+          <div class="form-row"><label>Талия (см)</label><input type="number" step="0.1" id="m-waist" inputmode="decimal"></div>
+          <div class="form-row"><label>Бицепс (см)</label><input type="number" step="0.1" id="m-arms" inputmode="decimal"></div>
+        </div>
+        <div class="row">
+          <div class="form-row"><label>Бедро (см)</label><input type="number" step="0.1" id="m-legs" inputmode="decimal"></div>
+          <div class="form-row"><label>Плечи (см)</label><input type="number" step="0.1" id="m-shoulders" inputmode="decimal"></div>
+        </div>
+        <button class="btn" id="m-save" style="width:100%;">Сохранить</button>
       </div>
-      <div class="row">
-        <div class="form-row"><label>Талия (см)</label><input type="number" step="0.1" id="m-waist" inputmode="decimal"></div>
-        <div class="form-row"><label>Бицепс (см)</label><input type="number" step="0.1" id="m-arms" inputmode="decimal"></div>
-      </div>
-      <div class="row">
-        <div class="form-row"><label>Бедро (см)</label><input type="number" step="0.1" id="m-legs" inputmode="decimal"></div>
-        <div class="form-row"><label>Плечи (см)</label><input type="number" step="0.1" id="m-shoulders" inputmode="decimal"></div>
-      </div>
-      <button class="btn" id="m-save" style="width:100%;">Сохранить</button>
-    </div>
-    ${list?.length ? `<div class="card"><h2>История</h2>
-      ${list.map(m => `
-        <div style="padding:0.6rem 0; border-bottom:1px solid #2a3240;">
-          <strong>${new Date(m.date).toLocaleDateString('ru-RU')}</strong>
-          <div style="font-size:0.85rem; color:#8a92a0; margin-top:0.25rem;">${fmt(m)}</div>
-        </div>`).join('')}
-    </div>` : ''}`;
-
-  $('#m-save').onclick = async () => {
-    const num = id => { const v = $(id).value; return v ? parseFloat(v) : null; };
-    const payload = {
-      user_id: state.user.id, date: $('#m-date').value,
-      weight_kg: num('#m-weight'), chest_cm: num('#m-chest'),
-      waist_cm: num('#m-waist'), arms_cm: num('#m-arms'),
-      legs_cm: num('#m-legs'), shoulders_cm: num('#m-shoulders'),
+      ${arr?.length ? `<div class="card"><h2>История</h2>
+        ${arr.map(m => `
+          <div style="padding:0.6rem 0; border-bottom:1px solid #2a3240;">
+            <strong>${new Date(m.date).toLocaleDateString('ru-RU')}</strong>
+            <div style="font-size:0.85rem; color:#8a92a0; margin-top:0.25rem;">${fmt(m)}</div>
+          </div>`).join('')}
+      </div>` : ''}`;
+    $('#m-save').onclick = async () => {
+      const num = id => { const v = $(id).value; return v ? parseFloat(v) : null; };
+      const payload = {
+        user_id: state.user.id, date: $('#m-date').value,
+        weight_kg: num('#m-weight'), chest_cm: num('#m-chest'),
+        waist_cm: num('#m-waist'), arms_cm: num('#m-arms'),
+        legs_cm: num('#m-legs'), shoulders_cm: num('#m-shoulders'),
+      };
+      try {
+        if (!navigator.onLine) throw new Error('offline');
+        const { error } = await withTimeout(supabase.from('measurements').insert(payload), 3000);
+        if (error) throw error;
+      } catch (e) {
+        addPending({ type: 'measurement', measurement: payload });
+        alert('Нет сети — замер сохранён офлайн и отправится позже.');
+      }
+      renderMeasurements();
     };
-    try {
-      if (!navigator.onLine) throw new Error('offline');
-      const { error } = await supabase.from('measurements').insert(payload);
-      if (error) throw error;
-    } catch (e) {
-      addPending({ type: 'measurement', measurement: payload });
-      alert('Нет сети — замер сохранён офлайн и отправится позже.');
-    }
-    renderMeasurements();
-  };
+  }
 }
 
+// ==== 1ПМ ====
 async function renderORM() {
   const view = $('#view');
-  let list = [];
+  let list = lcGet('orm_' + state.user.id, []);
+  drawORM(list);
   try {
-    const { data, error } = await supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100);
+    const { data, error } = await withTimeout(
+      supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100), 2500);
     if (error) throw error;
     list = data || [];
-  } catch (e) { list = []; }
+    lcSet('orm_' + state.user.id, list);
+    if (state.currentTab === 'orm') drawORM(list);
+  } catch(e) {}
 
-  const byEx = {};
-  for (const r of list || []) (byEx[r.exercise] ||= []).push(r);
-  const allExercises = [...new Set(Object.values(EXERCISES).flat())];
-
-  view.innerHTML = `
-    <div class="card">
-      <h2>Новый 1ПМ</h2>
-      <div class="form-row"><label>Упражнение</label>
-        <input list="orm-ex-list" id="orm-ex" placeholder="Начни вводить...">
-        <datalist id="orm-ex-list">${allExercises.map(e => `<option value="${e}">`).join('')}</datalist>
-      </div>
-      <div class="row">
-        <div class="form-row"><label>Дата</label><input type="date" id="orm-date" value="${todayStr()}"></div>
-        <div class="form-row"><label>Вес (кг)</label><input type="number" step="any" id="orm-weight" inputmode="decimal"></div>
-      </div>
-      <button class="btn" id="orm-save" style="width:100%;">Сохранить</button>
-    </div>
-    ${Object.entries(byEx).map(([ex, items]) => `
+  function drawORM(arr) {
+    const byEx = {};
+    for (const r of arr || []) (byEx[r.exercise] ||= []).push(r);
+    const allExercises = [...new Set(Object.values(EXERCISES).flat())];
+    view.innerHTML = `
       <div class="card">
-        <h3>${ex}</h3>
-        <div style="font-size:0.9rem; color:#6ee7a7; margin-bottom:0.4rem;">Максимум: ${Math.max(...items.map(i => i.weight_kg))} кг</div>
-        ${items.slice(0, 5).map(i => `<div style="font-size:0.85rem; color:#8a92a0;">${new Date(i.date).toLocaleDateString('ru-RU')} — ${i.weight_kg} кг</div>`).join('')}
-      </div>`).join('')}`;
-
-  $('#orm-save').onclick = async () => {
-    const ex = $('#orm-ex').value.trim();
-    const w = parseFloat($('#orm-weight').value);
-    if (!ex || !w) { alert('Заполни упражнение и вес'); return; }
-    const payload = { user_id: state.user.id, date: $('#orm-date').value, exercise: ex, weight_kg: w };
-    try {
-      if (!navigator.onLine) throw new Error('offline');
-      const { error } = await supabase.from('one_rep_max').insert(payload);
-      if (error) throw error;
-    } catch (e) {
-      addPending({ type: 'orm', orm: payload });
-      alert('Нет сети — 1ПМ сохранён офлайн и отправится позже.');
-    }
-    renderORM();
-  };
+        <h2>Новый 1ПМ</h2>
+        <div class="form-row"><label>Упражнение</label>
+          <input list="orm-ex-list" id="orm-ex" placeholder="Начни вводить...">
+          <datalist id="orm-ex-list">${allExercises.map(e => `<option value="${e}">`).join('')}</datalist>
+        </div>
+        <div class="row">
+          <div class="form-row"><label>Дата</label><input type="date" id="orm-date" value="${todayStr()}"></div>
+          <div class="form-row"><label>Вес (кг)</label><input type="number" step="any" id="orm-weight" inputmode="decimal"></div>
+        </div>
+        <button class="btn" id="orm-save" style="width:100%;">Сохранить</button>
+      </div>
+      ${Object.entries(byEx).map(([ex, items]) => `
+        <div class="card">
+          <h3>${ex}</h3>
+          <div style="font-size:0.9rem; color:#6ee7a7; margin-bottom:0.4rem;">Максимум: ${Math.max(...items.map(i => i.weight_kg))} кг</div>
+          ${items.slice(0, 5).map(i => `<div style="font-size:0.85rem; color:#8a92a0;">${new Date(i.date).toLocaleDateString('ru-RU')} — ${i.weight_kg} кг</div>`).join('')}
+        </div>`).join('')}`;
+    $('#orm-save').onclick = async () => {
+      const ex = $('#orm-ex').value.trim();
+      const w = parseFloat($('#orm-weight').value);
+      if (!ex || !w) { alert('Заполни упражнение и вес'); return; }
+      const payload = { user_id: state.user.id, date: $('#orm-date').value, exercise: ex, weight_kg: w };
+      try {
+        if (!navigator.onLine) throw new Error('offline');
+        const { error } = await withTimeout(supabase.from('one_rep_max').insert(payload), 3000);
+        if (error) throw error;
+      } catch (e) {
+        addPending({ type: 'orm', orm: payload });
+        alert('Нет сети — 1ПМ сохранён офлайн и отправится позже.');
+      }
+      renderORM();
+    };
+  }
 }
 
+// ==== СБРОС ====
 async function resetCycleKeepHistory() {
   if (!navigator.onLine) { alert('Нужен интернет для сброса'); return; }
   const pending = getPendingWorkouts().length;
-  if (pending > 0) {
-    alert(`Есть ${pending} несинхронизированных тренировок. Подожди, пока они отправятся на сервер.`);
-    return;
-  }
-  if (!confirm('Начать цикл сначала?\n\n• Прогресс цикла обнулится — следующая тренировка будет первой в цикле\n• История тренировок, веса и «В прошлый раз» ОСТАНУТСЯ\n• Замеры и 1ПМ не тронутся')) return;
+  if (pending > 0) { alert(`Есть ${pending} несинхронизированных тренировок. Подожди, пока они отправятся на сервер.`); return; }
+  if (!confirm('Начать цикл сначала?\n\n• Прогресс цикла обнулится\n• История тренировок и веса ОСТАНУТСЯ\n• Замеры и 1ПМ не тронутся')) return;
   try {
     const raw = await getCompletedWorkoutCountRaw();
-    const { error } = await supabase.from('profiles').update({ cycle_offset: raw }).eq('id', state.user.id);
+    const { error } = await withTimeout(supabase.from('profiles').update({ cycle_offset: raw }).eq('id', state.user.id), 3000);
     if (error) throw error;
     state.profile = { ...state.profile, cycle_offset: raw };
     lcSet('profile_' + state.user.id, state.profile);
-    alert('Цикл сброшен. Следующая тренировка — первая в цикле.');
+    alert('Цикл сброшен.');
     showTab('profile');
-  } catch (e) {
-    alert('Ошибка: ' + (e?.message || e));
-  }
+  } catch (e) { alert('Ошибка: ' + (e?.message || e)); }
 }
 
 async function deleteAllWorkouts() {
   if (!navigator.onLine) { alert('Нужен интернет для удаления'); return; }
-  if (!confirm('⚠️ Стереть ВСЕ тренировки?\n\n• Удалит все тренировки и подходы (история, веса, «В прошлый раз»)\n• Замеры и 1ПМ НЕ тронутся\n• Действие необратимо')) return;
+  if (!confirm('⚠️ Стереть ВСЕ тренировки?\n\n• Удалит все тренировки и подходы\n• Замеры и 1ПМ НЕ тронутся\n• Действие необратимо')) return;
   try {
-    const { data: workouts, error: qErr } = await supabase.from('workouts').select('id').eq('user_id', state.user.id);
+    const { data: workouts, error: qErr } = await withTimeout(
+      supabase.from('workouts').select('id').eq('user_id', state.user.id), 3000);
     if (qErr) throw qErr;
     if (workouts?.length) {
       const ids = workouts.map(w => w.id);
-      await supabase.from('sets').delete().in('workout_id', ids);
-      const { error: dErr } = await supabase.from('workouts').delete().eq('user_id', state.user.id);
+      await withTimeout(supabase.from('sets').delete().in('workout_id', ids), 5000);
+      const { error: dErr } = await withTimeout(supabase.from('workouts').delete().eq('user_id', state.user.id), 5000);
       if (dErr) throw dErr;
     }
-    await supabase.from('profiles').update({ cycle_offset: 0 }).eq('id', state.user.id);
+    await withTimeout(supabase.from('profiles').update({ cycle_offset: 0 }).eq('id', state.user.id), 3000);
     state.profile = { ...state.profile, cycle_offset: 0 };
     lcSet('profile_' + state.user.id, state.profile);
     state.workoutDraft = null;
@@ -1029,20 +1031,18 @@ async function deleteAllWorkouts() {
         }
       });
     } catch(e) {}
-    alert('Все тренировки удалены. Начинаем с чистого листа. Замеры и 1ПМ не тронуты.');
+    alert('Все тренировки удалены. Начинаем с чистого листа.');
     showTab('profile');
-  } catch (e) {
-    alert('Ошибка: ' + (e?.message || e));
-  }
+  } catch (e) { alert('Ошибка: ' + (e?.message || e)); }
 }
 
+// ==== ПРОФИЛЬ ====
 async function renderProfile() {
   const view = $('#view');
   const p = state.profile;
   const completedCount = await getCompletedWorkoutCount();
   const cycle = getCycle(p);
   const info = getCycleInfo(completedCount, p.days_per_week, cycle);
-
   let tempCycle = [...cycle];
 
   let installBlockHtml = '';
@@ -1056,18 +1056,12 @@ async function renderProfile() {
     } else if (isIOS()) {
       installBlockHtml = `
         <div style="font-size:0.9rem; color:#aab; margin-bottom:0.5rem;">
-          В Safari нажми <strong>«Поделиться»</strong> (квадрат со стрелкой вверх) → <strong>«На экран „Домой“»</strong> → <strong>«Добавить»</strong>.
-        </div>
-        <div style="font-size:0.75rem; color:#8a92a0;">
-          После добавления появится иконка на рабочем столе, приложение откроется без адресной строки и будет работать офлайн.
+          В Safari нажми <strong>«Поделиться»</strong> → <strong>«На экран „Домой“»</strong> → <strong>«Добавить»</strong>.
         </div>`;
     } else {
       installBlockHtml = `
-        <div style="font-size:0.9rem; color:#aab; margin-bottom:0.5rem;">
-          Открой это приложение в <strong>Chrome</strong> или <strong>Edge</strong> (Android) — там появится кнопка «Установить». В Firefox на Android можно добавить через меню → «Добавить на главный экран» (но без режима приложения).
-        </div>
-        <div style="font-size:0.75rem; color:#8a92a0;">
-          На iPhone — открой в Safari → «Поделиться» → «На экран „Домой“».
+        <div style="font-size:0.9rem; color:#aab;">
+          Открой это приложение в <strong>Chrome</strong> или <strong>Edge</strong> (Android) — там появится кнопка «Установить». На iPhone — Safari → «Поделиться» → «На экран „Домой“».
         </div>`;
     }
   }
@@ -1083,7 +1077,7 @@ async function renderProfile() {
           <option value="2" ${p.days_per_week === 2 ? 'selected' : ''}>2 тренировки в неделю</option>
         </select>
         <div style="font-size:0.8rem; color:#8a92a0; margin-top:0.3rem;">
-          Если цикл не настроен вручную, при смене количества тренировок подставится стандартный цикл: для 3/нед — Л→С→Т, для 2/нед — С→Т.
+          Стандартный цикл: 3/нед — Л→С→Т, 2/нед — С→Т (если не настроен вручную).
         </div>
       </div>
       <div class="form-row">
@@ -1099,7 +1093,7 @@ async function renderProfile() {
     <div class="card">
       <h2>Цикл недель</h2>
       <div style="font-size:0.85rem; color:#8a92a0; margin-bottom:0.75rem;">
-        Настрой, какие недели идут подряд и когда начинается новый цикл. Одна неделя = ${p.days_per_week} тренировки.
+        Настрой, какие недели идут подряд. Одна неделя = ${p.days_per_week} тренировки.
       </div>
       <div id="cycle-editor"></div>
       <button class="btn ghost" id="cycle-add" style="width:100%; margin-top:0.5rem;">+ Добавить неделю</button>
@@ -1114,30 +1108,15 @@ async function renderProfile() {
 
     <div class="card">
       <h2>Сброс</h2>
-      <div style="font-size:0.85rem; color:#8a92a0; margin-bottom:0.75rem;">
-        Замеры и 1ПМ сброс не трогает — они остаются как есть.
-      </div>
-      <button class="btn ghost" id="reset-cycle" style="width:100%; margin-bottom:0.35rem; color:#fbbf24; border-color:#3a2f1a;">
-        Начать цикл сначала
-      </button>
-      <div style="font-size:0.75rem; color:#8a92a0; margin-bottom:1rem;">
-        Обнулит прогресс цикла. История тренировок и веса сохранятся.
-      </div>
-      <button class="btn ghost" id="delete-all-workouts" style="width:100%; margin-bottom:0.35rem; color:#ef4444; border-color:#3a1a1a;">
-        Стереть все тренировки
-      </button>
-      <div style="font-size:0.75rem; color:#8a92a0;">
-        Удалит всю историю тренировок и подходов. Начать с чистого листа. Замеры и 1ПМ не тронутся.
-      </div>
+      <button class="btn ghost" id="reset-cycle" style="width:100%; margin-bottom:0.35rem; color:#fbbf24; border-color:#3a2f1a;">Начать цикл сначала</button>
+      <div style="font-size:0.75rem; color:#8a92a0; margin-bottom:1rem;">Обнулит прогресс цикла. История и веса сохранятся.</div>
+      <button class="btn ghost" id="delete-all-workouts" style="width:100%; margin-bottom:0.35rem; color:#ef4444; border-color:#3a1a1a;">Стереть все тренировки</button>
+      <div style="font-size:0.75rem; color:#8a92a0;">Удалит всю историю тренировок и подходов. Замеры и 1ПМ не тронутся.</div>
     </div>
 
     <div class="card">
-      <button class="btn ghost" id="logout-btn" style="width:100%; color:#ef4444; border-color:#3a1a1a;">
-        Выйти из аккаунта
-      </button>
-      <div style="font-size:0.75rem; color:#8a92a0; margin-top:0.4rem; text-align:center;">
-        Данные не удаляются. Понадобится снова ввести email и пароль.
-      </div>
+      <button class="btn ghost" id="logout-btn" style="width:100%; color:#ef4444; border-color:#3a1a1a;">Выйти из аккаунта</button>
+      <div style="font-size:0.75rem; color:#8a92a0; margin-top:0.4rem; text-align:center;">Данные не удаляются. Понадобится снова ввести email и пароль.</div>
     </div>`;
 
   function renderCycleEditor() {
@@ -1152,15 +1131,9 @@ async function renderProfile() {
         </select>
         <button type="button" class="btn ghost cycle-del" data-cycle-idx="${i}" ${tempCycle.length <= 1 ? 'disabled' : ''} style="padding:0.4rem; font-size:1rem;">×</button>
       </div>`).join('');
-    editor.querySelectorAll('select').forEach(s => {
-      s.onchange = () => { tempCycle[+s.dataset.cycleIdx] = +s.value; };
-    });
+    editor.querySelectorAll('select').forEach(s => { s.onchange = () => { tempCycle[+s.dataset.cycleIdx] = +s.value; }; });
     editor.querySelectorAll('.cycle-del').forEach(b => {
-      b.onclick = () => {
-        if (tempCycle.length <= 1) return;
-        tempCycle.splice(+b.dataset.cycleIdx, 1);
-        renderCycleEditor();
-      };
+      b.onclick = () => { if (tempCycle.length <= 1) return; tempCycle.splice(+b.dataset.cycleIdx, 1); renderCycleEditor(); };
     });
     $('#cycle-info').textContent = `Недель в цикле: ${tempCycle.length} · тренировок до повтора: ${tempCycle.length * p.days_per_week}`;
   }
@@ -1172,13 +1145,11 @@ async function renderProfile() {
     tempCycle.push((last + 1) % 3);
     renderCycleEditor();
   };
-
   $('#cycle-reset').onclick = () => {
     tempCycle = [...(DEFAULT_CYCLES[p.days_per_week] || [0, 1, 2])];
     renderCycleEditor();
-    alert('Выбран стандартный цикл. Нажми «Сохранить цикл», чтобы применить.');
+    alert('Выбран стандартный цикл. Нажми «Сохранить цикл».');
   };
-
   $('#cycle-save').onclick = async () => {
     if (tempCycle.length === 0) { alert('Нужна хотя бы одна неделя'); return; }
     const def = DEFAULT_CYCLES[p.days_per_week] || [0, 1, 2];
@@ -1186,19 +1157,14 @@ async function renderProfile() {
     const value = isDefault ? null : tempCycle;
     if (!navigator.onLine) { alert('Нужен интернет для сохранения цикла'); return; }
     try {
-      const { error } = await supabase.from('profiles').update({ cycle_config: value }).eq('id', state.user.id);
+      const { error } = await withTimeout(supabase.from('profiles').update({ cycle_config: value }).eq('id', state.user.id), 3000);
       if (error) throw error;
       state.profile = { ...state.profile, cycle_config: value };
       lcSet('profile_' + state.user.id, state.profile);
       alert('Цикл сохранён');
       renderProfile();
     } catch (e) {
-      const msg = e?.message || String(e);
-      if (msg.includes('cycle_config')) {
-        alert('В базе нет колонки cycle_config. Выполни в Supabase SQL Editor:\n\nALTER TABLE profiles ADD COLUMN IF NOT EXISTS cycle_config jsonb;');
-      } else {
-        alert('Ошибка: ' + msg);
-      }
+      alert('Ошибка: ' + (e?.message || e));
     }
   };
 
@@ -1215,35 +1181,25 @@ async function renderProfile() {
     lcSet('profile_' + state.user.id, newProfile);
     try {
       if (!navigator.onLine) throw new Error('offline');
-      const { error } = await supabase.from('profiles').update(upd).eq('id', state.user.id);
+      const { error } = await withTimeout(supabase.from('profiles').update(upd).eq('id', state.user.id), 3000);
       if (error) throw error;
       alert('Сохранено');
-    } catch (e) {
-      alert('Нет сети — сохранено локально, синхронизируется позже');
-    }
+    } catch (e) { alert('Нет сети — сохранено локально'); }
     renderProfile();
   };
 
   $('#reset-cycle').onclick = resetCycleKeepHistory;
   $('#delete-all-workouts').onclick = deleteAllWorkouts;
-  $('#logout-btn').onclick = () => {
-    if (confirm('Выйти из аккаунта?')) supabase.auth.signOut();
-  };
+  $('#logout-btn').onclick = () => { if (confirm('Выйти из аккаунта?')) supabase.auth.signOut(); };
 
   const installBtn = $('#install-btn');
   if (installBtn) {
     installBtn.onclick = async () => {
-      if (!deferredPrompt) {
-        alert('Установка недоступна. Открой сайт в Chrome (Android) или Safari (iPhone).');
-        return;
-      }
+      if (!deferredPrompt) { alert('Установка недоступна. Открой в Chrome (Android) или Safari (iPhone).'); return; }
       deferredPrompt.prompt();
       const { outcome } = await deferredPrompt.userChoice;
-      deferredPrompt = null;
-      installAvailable = false;
-      if (outcome === 'accepted') {
-        // приложение установлено
-      }
+      deferredPrompt = null; installAvailable = false;
+      if (outcome === 'accepted') {}
       renderProfile();
     };
   }
