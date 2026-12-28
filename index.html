@@ -67,6 +67,7 @@
   .cycle-row { display: grid; grid-template-columns: 2rem 1fr 2.4rem; gap: 0.4rem; align-items: center; margin-bottom: 0.4rem; }
   .cycle-row .cycle-num { color: #667; text-align: center; }
   .cycle-row select { margin-bottom: 0; }
+  .notice { font-size: 0.8rem; color: #fbbf24; text-align: center; margin-bottom: 0.5rem; }
 </style>
 </head>
 <body>
@@ -145,12 +146,17 @@ const EFFORT_HINTS = ['1–2 повтора в запас', '1 повтор в �
 const DEFAULT_CYCLES = { 2: [1, 2], 3: [0, 1, 2] };
 
 // ==== Утилиты ====
-function withTimeout(promise, ms = 2500) {
+function uuid() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random()*16|0, v = c === 'x' ? r : (r&0x3|0x8);
+    return v.toString(16);
+  });
+}
+function withTimeout(promise, ms = 8000) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; reject(new Error('timeout')); }
-    }, ms);
+    const timer = setTimeout(() => { if (!settled) { settled = true; reject(new Error('timeout')); } }, ms);
     promise.then(
       (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
       (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } }
@@ -198,7 +204,7 @@ function buildTemplate(profile, completedCount) {
   };
 }
 
-const state = { user: null, profile: null, restInterval: null, restRemaining: 0, currentTab: null, workoutDraft: null };
+const state = { user: null, profile: null, restInterval: null, restRemaining: 0, currentTab: null, workoutDraft: null, viewToken: 0 };
 let pendingDays = null;
 const $ = (s) => document.querySelector(s);
 
@@ -213,13 +219,11 @@ function isIOS() {
 }
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
-  deferredPrompt = e;
-  installAvailable = true;
+  deferredPrompt = e; installAvailable = true;
   if (state.currentTab === 'profile' && state.user) renderProfile();
 });
 window.addEventListener('appinstalled', () => {
-  deferredPrompt = null;
-  installAvailable = false;
+  deferredPrompt = null; installAvailable = false;
   if (state.currentTab === 'profile' && state.user) renderProfile();
 });
 
@@ -236,6 +240,127 @@ function setPending(arr) { lcSet(pendingKey(), arr); }
 function addPending(item) { const arr = getPending(); arr.push(item); setPending(arr); }
 function getPendingWorkouts() { return getPending().filter(p => p.type === 'workout' || (p.workout && p.sets)); }
 
+// ==== КЭШ ПОДСКАЗОК ПО ТИПУ НЕДЕЛИ ====
+function hintsCacheKey(weekType) { return 'hints_' + state.user.id + '_' + weekType; }
+function getServerHintsCache(weekType) {
+  return lcGet(hintsCacheKey(weekType), { lastByExercise: {}, lastExPerGroup: {} });
+}
+function saveServerHintsCache(weekType, data) {
+  lcSet(hintsCacheKey(weekType), data);
+}
+
+// Объединяет серверный кэш и офлайн-очередь (pending новее сервера)
+function getCombinedHints(weekType) {
+  const server = getServerHintsCache(weekType);
+  const lastByExercise = { ...(server.lastByExercise || {}) };
+  const lastExPerGroup = { ...(server.lastExPerGroup || {}) };
+
+  const pending = getPendingWorkouts().filter(p => p.workout && p.workout.week_type === weekType);
+  const seenEx = new Set();
+  const seenGroup = new Set();
+
+  // Идём с конца (самые свежие pending)
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const item = pending[i];
+    const sets = item.sets || [];
+    const byEx = {};
+    for (const s of sets) {
+      if (s.reps == null && s.weight_kg == null) continue;
+      (byEx[s.exercise] ||= []).push({ set_number: s.set_number, reps: s.reps, weight_kg: s.weight_kg });
+      if (!seenGroup.has(s.muscle_group)) {
+        seenGroup.add(s.muscle_group);
+        lastExPerGroup[s.muscle_group] = s.exercise;
+      }
+    }
+    for (const [ex, arr] of Object.entries(byEx)) {
+      if (!seenEx.has(ex)) {
+        seenEx.add(ex);
+        arr.sort((a,b) => a.set_number - b.set_number);
+        lastByExercise[ex] = arr;
+      }
+    }
+  }
+  return { lastByExercise, lastExPerGroup };
+}
+
+// Оптимистично обновляем кэш после сохранения тренировки
+function updateHintsCacheOnSave(weekType, setsPayload, selectedByMuscle) {
+  const server = getServerHintsCache(weekType);
+  const lastByExercise = { ...(server.lastByExercise || {}) };
+  const lastExPerGroup = { ...(server.lastExPerGroup || {}) };
+
+  const byEx = {};
+  for (const s of setsPayload) {
+    if (s.reps == null && s.weight_kg == null) continue;
+    (byEx[s.exercise] ||= []).push({ set_number: s.set_number, reps: s.reps, weight_kg: s.weight_kg });
+    if (selectedByMuscle && selectedByMuscle[s.muscle_group]) {
+      lastExPerGroup[s.muscle_group] = selectedByMuscle[s.muscle_group];
+    }
+  }
+  for (const [ex, arr] of Object.entries(byEx)) {
+    arr.sort((a,b) => a.set_number - b.set_number);
+    lastByExercise[ex] = arr;
+  }
+  saveServerHintsCache(weekType, { lastByExercise, lastExPerGroup, updatedAt: Date.now() });
+}
+
+// Обновление кэша подсказок с сервера (2 запроса вместо десятков)
+async function refreshHintsFromServer(weekType) {
+  if (!navigator.onLine) return false;
+  try {
+    const { data: workouts, error: wErr } = await withTimeout(
+      supabase.from('workouts').select('id, created_at')
+        .eq('user_id', state.user.id).eq('week_type', weekType).eq('completed', true)
+        .order('created_at', { ascending: false }).limit(20), 8000);
+    if (wErr) throw wErr;
+    if (!workouts || !workouts.length) {
+      // нет тренировок этого типа — но не затираем кэш, если pending есть? Сервер пуст -> пустой кэш нормально
+      saveServerHintsCache(weekType, { lastByExercise: {}, lastExPerGroup: {}, updatedAt: Date.now() });
+      return true;
+    }
+    const ids = workouts.map(w => w.id);
+    const { data: sets, error: sErr } = await withTimeout(
+      supabase.from('sets').select('workout_id, muscle_group, exercise, set_number, reps, weight_kg')
+        .in('workout_id', ids), 8000);
+    if (sErr) throw sErr;
+
+    const orderIndex = {};
+    workouts.forEach((w, idx) => { orderIndex[w.id] = idx; });
+
+    const setsByWorkout = {};
+    for (const s of (sets || [])) {
+      (setsByWorkout[s.workout_id] ||= []).push(s);
+    }
+
+    const lastByExercise = {};
+    const lastExPerGroup = {};
+    // идём от самых свежих тренировок к старым
+    for (const w of workouts) {
+      const wSets = setsByWorkout[w.id] || [];
+      if (!wSets.length) continue;
+      const byExInWorkout = {};
+      for (const s of wSets) {
+        if (s.reps == null && s.weight_kg == null) continue;
+        (byExInWorkout[s.exercise] ||= []).push({ set_number: s.set_number, reps: s.reps, weight_kg: s.weight_kg });
+        if (!(s.muscle_group in lastExPerGroup)) {
+          lastExPerGroup[s.muscle_group] = s.exercise;
+        }
+      }
+      for (const [ex, arr] of Object.entries(byExInWorkout)) {
+        if (!(ex in lastByExercise)) {
+          arr.sort((a,b) => a.set_number - b.set_number);
+          lastByExercise[ex] = arr;
+        }
+      }
+    }
+    saveServerHintsCache(weekType, { lastByExercise, lastExPerGroup, updatedAt: Date.now() });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ==== СИНХРОНИЗАЦИЯ ОЧЕРЕДИ ====
 async function syncPending() {
   const arr = getPending();
   if (!arr.length || !state.user) return 0;
@@ -244,27 +369,54 @@ async function syncPending() {
   for (const item of arr) {
     try {
       if (item.type === 'measurement') {
-        const { error } = await withTimeout(supabase.from('measurements').insert(item.measurement), 3000);
+        const { error } = await withTimeout(supabase.from('measurements').insert(item.measurement), 8000);
         if (error) throw error;
       } else if (item.type === 'orm') {
-        const { error } = await withTimeout(supabase.from('one_rep_max').insert(item.orm), 3000);
+        const { error } = await withTimeout(supabase.from('one_rep_max').insert(item.orm), 8000);
         if (error) throw error;
       } else {
         const payload = item.workout || item;
-        const { data: workout, error: wErr } = await withTimeout(supabase.from('workouts').insert(payload).select().single(), 3000);
-        if (wErr) throw wErr;
+        if (!payload.id) payload.id = uuid();
         const setsArr = item.sets || [];
-        if (setsArr.length) {
-          const setsWithId = setsArr.map(s => ({ ...s, workout_id: workout.id }));
-          const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 3000);
-          if (sErr) {
-            await supabase.from('workouts').delete().eq('id', workout.id);
-            throw sErr;
+        let workoutId = payload.id;
+
+        const { data: workout, error: wErr } = await withTimeout(
+          supabase.from('workouts').insert(payload).select().single(), 8000);
+
+        if (wErr) {
+          if (wErr.code === '23505') {
+            // уже записано ранее (например, при таймауте)
+            const { data: existingSets } = await withTimeout(
+              supabase.from('sets').select('id').eq('workout_id', workoutId).limit(1), 8000);
+            if (!existingSets || !existingSets.length) {
+              if (setsArr.length) {
+                const setsWithId = setsArr.map(s => ({ ...s, workout_id: workoutId }));
+                const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 8000);
+                if (sErr) throw sErr;
+              }
+            }
+          } else {
+            throw wErr;
+          }
+        } else {
+          workoutId = workout.id;
+          if (setsArr.length) {
+            const setsWithId = setsArr.map(s => ({ ...s, workout_id: workoutId }));
+            const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 8000);
+            if (sErr) {
+              await supabase.from('workouts').delete().eq('id', workoutId);
+              throw sErr;
+            }
           }
         }
+        // при синке офлайн-тренировки поднимаем счётчик серверного кэша
+        const countKey = 'count_' + state.user.id;
+        lcSet(countKey, (lcGet(countKey, 0) || 0) + 1);
       }
       synced++;
-    } catch (e) { remaining.push(item); }
+    } catch (e) {
+      remaining.push(item);
+    }
   }
   setPending(remaining);
   return synced;
@@ -275,8 +427,7 @@ function makeIconPng(emoji, size) {
   const canvas = document.createElement('canvas');
   canvas.width = size; canvas.height = size;
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#0f1115';
-  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#0f1115'; ctx.fillRect(0, 0, size, size);
   ctx.font = `${Math.floor(size*0.62)}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText(emoji, size/2, size/2 + size*0.02);
@@ -387,7 +538,7 @@ async function loadProfileAndShow() {
   let profile = lcGet('profile_' + state.user.id, null);
   try {
     const { data, error } = await withTimeout(
-      supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle(), 2500);
+      supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle(), 6000);
     if (error) throw error;
     profile = data;
   } catch(e) {}
@@ -395,8 +546,7 @@ async function loadProfileAndShow() {
     const days = pendingDays ?? 3;
     const newProfile = { id: state.user.id, name: state.user.email.split('@')[0], days_per_week: days, is_friend: false, cycle_offset: 0, cycle_config: null };
     try {
-      const { data, error } = await withTimeout(
-        supabase.from('profiles').insert(newProfile).select().single(), 2500);
+      const { data, error } = await withTimeout(supabase.from('profiles').insert(newProfile).select().single(), 6000);
       if (!error && data) profile = data;
     } catch(e) {}
     profile = profile || newProfile;
@@ -410,12 +560,16 @@ async function loadProfileAndShow() {
   $('#auth-screen').classList.add('hidden');
   $('#app').classList.remove('hidden');
   showTab('workout');
-  if (navigator.onLine) syncPending().then(n => { if (n > 0) console.log('Synced', n); });
+  if (navigator.onLine) {
+    syncPending().then(n => {
+      if (n > 0 && state.currentTab) showTab(state.currentTab);
+    });
+  }
 }
 
 (async () => {
   try {
-    const { data: { session } } = await withTimeout(supabase.auth.getSession(), 2000);
+    const { data: { session } } = await withTimeout(supabase.auth.getSession(), 3000);
     if (session) { state.user = session.user; loadProfileAndShow(); }
     else { $('#loading-screen').classList.add('hidden'); $('#auth-screen').classList.remove('hidden'); }
   } catch(e) {
@@ -436,7 +590,11 @@ supabase.auth.onAuthStateChange((event, session) => {
 });
 
 window.addEventListener('online', () => {
-  if (state.user) syncPending().then(n => { if (n > 0 && state.currentTab) showTab(state.currentTab); });
+  if (state.user) {
+    syncPending().then(n => {
+      if (n > 0 && state.currentTab) showTab(state.currentTab);
+    });
+  }
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.user && getPending().length) syncPending();
@@ -451,83 +609,66 @@ function showTab(name) {
   tabs[name]();
 }
 
-// ==== ДАННЫЕ ====
+// ==== СЧЁТЧИК ТРЕНИРОВОК ====
 async function getCompletedWorkoutCountRaw() {
   const { count, error } = await withTimeout(
-    supabase.from('workouts').select('*', { count: 'exact', head: true }).eq('user_id', state.user.id).eq('completed', true), 2500);
+    supabase.from('workouts').select('*', { count: 'exact', head: true }).eq('user_id', state.user.id).eq('completed', true), 8000);
   if (error) throw error;
   return count || 0;
 }
-async function getCompletedWorkoutCount() {
-  const pendingCount = getPendingWorkouts().length;
-  const cacheKey = 'count_' + state.user.id;
+function getFastCount() {
+  const cachedRaw = lcGet('count_' + state.user.id, 0) || 0;
   const offset = state.profile?.cycle_offset || 0;
+  const pendingCount = getPendingWorkouts().length;
+  return Math.max(0, cachedRaw - offset) + pendingCount;
+}
+async function getCompletedWorkoutCount() {
+  const offset = state.profile?.cycle_offset || 0;
+  const pendingCount = getPendingWorkouts().length;
   try {
     const raw = await getCompletedWorkoutCountRaw();
-    lcSet(cacheKey, raw);
+    lcSet('count_' + state.user.id, raw);
     return Math.max(0, raw - offset) + pendingCount;
   } catch (e) {
-    return Math.max(0, lcGet(cacheKey, 0) - offset) + pendingCount;
-  }
-}
-async function getLastExercisePerGroup() {
-  const cacheKey = 'lastex_' + state.user.id;
-  try {
-    const { data, error } = await withTimeout(
-      supabase.from('sets').select('muscle_group, exercise, created_at').order('created_at', { ascending: false }).limit(200), 2500);
-    if (error) throw error;
-    const map = {};
-    for (const s of data || []) { if (!map[s.muscle_group]) map[s.muscle_group] = s.exercise; }
-    lcSet(cacheKey, map);
-    return map;
-  } catch (e) {
-    return lcGet(cacheKey, {});
-  }
-}
-async function getRecentWorkoutsOfType(weekType, limit=15) {
-  const cacheKey = 'recenttype_' + state.user.id + '_' + weekType;
-  try {
-    const { data, error } = await withTimeout(
-      supabase.from('workouts').select('id, created_at')
-        .eq('user_id', state.user.id).eq('week_type', weekType).eq('completed', true)
-        .order('created_at', { ascending: false }).limit(limit), 2500);
-    if (error) throw error;
-    lcSet(cacheKey, data || []);
-    return data || [];
-  } catch (e) {
-    return lcGet(cacheKey, []);
-  }
-}
-async function getLastSetsForExercise(exercise, weekType, recentWorkouts) {
-  const cacheKey = 'lastsets_' + state.user.id + '_' + weekType + '_' + exercise.replace(/[^a-zа-я0-9]/gi, '_');
-  try {
-    for (const w of recentWorkouts || []) {
-      const { data: sets, error } = await withTimeout(
-        supabase.from('sets').select('set_number, reps, weight_kg')
-          .eq('workout_id', w.id).eq('exercise', exercise).order('set_number', { ascending: true }), 2000);
-      if (error) throw error;
-      if (sets && sets.length) { lcSet(cacheKey, sets); return sets; }
-    }
-    return lcGet(cacheKey, []);
-  } catch (e) {
-    return lcGet(cacheKey, []);
+    return getFastCount();
   }
 }
 
-// ==== ТРЕНИРОВКА (быстрый рендер) ====
+// ==== ТРЕНИРОВКА ====
+function applyHintsToDOM(view, template, hints, pendingNotice) {
+  for (const block of template.blocks) {
+    const m = block.muscle;
+    const select = view.querySelector(`select[data-exercise="${m}"]`);
+    const hintEl = view.querySelector(`[data-hint="${m}"]`);
+    if (!select || !hintEl) continue;
+    const ex = select.value;
+    const sets = hints.lastByExercise[ex] || [];
+    view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
+      const r = row.querySelector('[data-reps]');
+      const w = row.querySelector('[data-weight]');
+      const prev = sets[i];
+      r.placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
+      w.placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
+    });
+    const hasAny = sets.some(s => s.reps != null || s.weight_kg != null);
+    hintEl.textContent = hasAny
+      ? `В прошлый раз (${template.week_name.toLowerCase()}): ` + sets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ')
+      : 'Новое упражнение';
+  }
+}
+
 async function renderWorkout() {
-  const cachedRawCount = lcGet('count_' + state.user.id, 0);
-  const offset = state.profile?.cycle_offset || 0;
-  const pendingCount = getPendingWorkouts().length;
-  const fastCount = Math.max(0, cachedRawCount - offset) + pendingCount;
+  const token = ++state.viewToken;
+  const fastCount = getFastCount();
   const template = buildTemplate(state.profile, fastCount);
   const view = $('#view');
-  const lastExMap = lcGet('lastex_' + state.user.id, {});
+  const combinedHints = getCombinedHints(template.week_type);
 
   state.workoutDraft = loadDraft(template);
   const draft = state.workoutDraft;
 
   let html = '';
+  const pendingCount = getPending().length;
   if (pendingCount > 0) {
     html += `<div class="pending-banner">🔄 ${pendingCount} запис${pendingCount === 1 ? 'ь' : 'и'} ждёт отправки на сервер</div>`;
   }
@@ -543,7 +684,8 @@ async function renderWorkout() {
 
   for (const block of template.blocks) {
     const m = block.muscle;
-    const pre = lastExMap[m] && block.options.includes(lastExMap[m]) ? lastExMap[m] : block.options[0];
+    const pre = combinedHints.lastExPerGroup[m] && block.options.includes(combinedHints.lastExPerGroup[m])
+      ? combinedHints.lastExPerGroup[m] : block.options[0];
     const savedEx = draft.blocks[m].exercise;
     const selEx = savedEx && block.options.includes(savedEx) ? savedEx : pre;
     draft.blocks[m].exercise = selEx;
@@ -585,7 +727,9 @@ async function renderWorkout() {
 
   view.innerHTML = html;
 
-  // Заполняем placeholder из кэша синхронно + применяем черновик + вешаем обработчики
+  // Применяем подсказки из кэша + pending сразу
+  applyHintsToDOM(view, template, combinedHints);
+
   for (const block of template.blocks) {
     const m = block.muscle;
     const blkEl = view.querySelector(`.block[data-block="${m}"]`);
@@ -594,22 +738,6 @@ async function renderWorkout() {
     const unskipBtn = blkEl.querySelector('.unskip-btn');
     const body = blkEl.querySelector('.block-body');
     const note = blkEl.querySelector('.skipped-note');
-
-    select.value = draft.blocks[m].exercise;
-
-    // placeholder'ы из кэша
-    const exCacheKey = 'lastsets_' + state.user.id + '_' + template.week_type + '_' + draft.blocks[m].exercise.replace(/[^a-zа-я0-9]/gi, '_');
-    const cachedSets = lcGet(exCacheKey, []);
-    view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
-      const prev = cachedSets[i];
-      row.querySelector('[data-reps]').placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
-      row.querySelector('[data-weight]').placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
-    });
-    const hintEl = view.querySelector(`[data-hint="${m}"]`);
-    const hasAny = cachedSets.some(s => s.reps != null || s.weight_kg != null);
-    hintEl.textContent = hasAny
-      ? `В прошлый раз (${template.week_name.toLowerCase()}): ` + cachedSets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ')
-      : 'Новое упражнение';
 
     draft.blocks[m].rows.forEach((r, i) => {
       const row = view.querySelector(`.set-row[data-muscle="${m}"][data-idx="${i}"]`);
@@ -646,7 +774,7 @@ async function renderWorkout() {
       });
     });
 
-    select.onchange = async () => {
+    select.onchange = () => {
       draft.blocks[m].exercise = select.value;
       draft.blocks[m].rows.forEach(r => { r.reps = ''; r.weight = ''; r.done = false; });
       view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach(row => {
@@ -656,7 +784,8 @@ async function renderWorkout() {
         row.querySelector('.confirm-set-btn').classList.remove('visible');
       });
       saveDraft();
-      await updateHintsForBlock(m, template.week_type, template.week_name);
+      const hintsNow = getCombinedHints(template.week_type);
+      applyHintsToDOM(view, template, hintsNow);
     };
 
     const applySkipped = (skipped) => {
@@ -681,12 +810,18 @@ async function renderWorkout() {
     const btn = $('#save-workout');
     btn.disabled = true; btn.textContent = 'Сохранение...';
 
-    const workoutPayload = { user_id: state.user.id, week_type: template.week_type, completed: true, date: template.date };
+    const workoutId = uuid();
+    const workoutPayload = {
+      id: workoutId, user_id: state.user.id, week_type: template.week_type,
+      completed: true, date: template.date,
+    };
     const setsPayload = [];
+    const selectedByMuscle = {};
     for (const block of template.blocks) {
       const m = block.muscle;
       if (draft.blocks[m].skipped) continue;
       const select = view.querySelector(`select[data-exercise="${m}"]`);
+      selectedByMuscle[m] = select.value;
       view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
         const reps = row.querySelector('[data-reps]').value;
         const weight = row.querySelector('[data-weight]').value;
@@ -703,23 +838,50 @@ async function renderWorkout() {
     let savedOnline = false;
     if (navigator.onLine) {
       try {
-        const { data: workout, error: wErr } = await withTimeout(
-          supabase.from('workouts').insert(workoutPayload).select().single(), 5000);
+        const { error: wErr } = await withTimeout(
+          supabase.from('workouts').insert(workoutPayload).select().single(), 10000);
         if (wErr) throw wErr;
         if (setsPayload.length) {
-          const setsWithId = setsPayload.map(s => ({ ...s, workout_id: workout.id }));
-          const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 5000);
-          if (sErr) { await supabase.from('workouts').delete().eq('id', workout.id); throw sErr; }
+          const setsWithId = setsPayload.map(s => ({ ...s, workout_id: workoutId }));
+          const { error: sErr } = await withTimeout(supabase.from('sets').insert(setsWithId), 10000);
+          if (sErr) {
+            await supabase.from('workouts').delete().eq('id', workoutId);
+            throw sErr;
+          }
         }
         savedOnline = true;
       } catch (e) {}
     }
-    if (!savedOnline) addPending({ type: 'workout', workout: workoutPayload, sets: setsPayload });
+
+    if (!savedOnline) {
+      addPending({ type: 'workout', workout: workoutPayload, sets: setsPayload });
+    }
+
+    // Оптимистично обновляем кэши, чтобы следующая тренировка сразу видела подсказки
+    updateHintsCacheOnSave(template.week_type, setsPayload, selectedByMuscle);
+
+    if (savedOnline) {
+      const countKey = 'count_' + state.user.id;
+      lcSet(countKey, (lcGet(countKey, 0) || 0) + 1);
+
+      // добавляем в кэш истории и деталей
+      const histKey = 'history_' + state.user.id;
+      const hist = lcGet(histKey, []);
+      hist.unshift({ id: workoutId, date: template.date, week_type: template.week_type, completed: true, created_at: new Date().toISOString() });
+      lcSet(histKey, hist.slice(0, 50));
+
+      const detailKey = 'detail_' + state.user.id + '_' + workoutId;
+      lcSet(detailKey, {
+        workout: { ...workoutPayload, created_at: new Date().toISOString() },
+        sets: setsPayload.map((s, idx) => ({ ...s, id: 'local_' + idx, workout_id: workoutId })),
+        updatedAt: Date.now()
+      });
+    }
 
     stopRestTimer();
     clearDraft();
 
-    const newCount = await getCompletedWorkoutCount();
+    const newCount = getFastCount();
     const cycle = getCycle(state.profile);
     const nextInfo = getCycleInfo(newCount, state.profile.days_per_week, cycle);
     if (savedOnline) {
@@ -730,64 +892,37 @@ async function renderWorkout() {
     showTab('history');
   };
 
-  // Фоновая синхронизация: обновляем подсказки, когда придут свежие данные
-  syncWorkoutFresh(template, fastCount);
-}
-
-async function updateHintsForBlock(muscle, weekType, weekName) {
-  try {
-    const select = document.querySelector(`select[data-exercise="${muscle}"]`);
-    const hintEl = document.querySelector(`[data-hint="${muscle}"]`);
-    if (!select || !hintEl) return;
-    const recent = await getRecentWorkoutsOfType(weekType);
-    const lastSets = await getLastSetsForExercise(select.value, weekType, recent);
-    document.querySelectorAll(`.set-row[data-muscle="${muscle}"]`).forEach((row, i) => {
-      const r = row.querySelector('[data-reps]');
-      const w = row.querySelector('[data-weight]');
-      const prev = lastSets[i];
-      r.placeholder = prev && prev.reps != null ? String(prev.reps) : 'повторы';
-      w.placeholder = prev && prev.weight_kg != null ? String(prev.weight_kg) : 'кг';
-    });
-    const hasAny = lastSets.some(s => s.reps != null || s.weight_kg != null);
-    hintEl.textContent = hasAny
-      ? `В прошлый раз (${weekName.toLowerCase()}): ` + lastSets.map(s => `${s.reps ?? '—'}×${s.weight_kg ?? '—'} кг`).join(' · ')
-      : 'Новое упражнение';
-  } catch(e) {}
-}
-
-async function syncWorkoutFresh(template, fastCount) {
-  try {
-    const freshCount = await getCompletedWorkoutCount();
-    if (freshCount !== fastCount) {
-      // изменилось количество тренировок — перерисуем
-      if (state.currentTab === 'workout') renderWorkout();
-      return;
-    }
-    const freshRecent = await getRecentWorkoutsOfType(template.week_type);
-    for (const block of template.blocks) {
-      if (state.currentTab !== 'workout') return;
-      await updateHintsForBlock(block.muscle, template.week_type, template.week_name);
-    }
-  } catch(e) {}
+  // Фоновое обновление с сервера: счётчик + подсказки (не блокирует UI)
+  (async () => {
+    if (!navigator.onLine) return;
+    try {
+      const [freshCount] = await Promise.all([
+        getCompletedWorkoutCount(),
+        refreshHintsFromServer(template.week_type)
+      ]);
+      if (state.viewToken !== token || state.currentTab !== 'workout') return;
+      if (freshCount !== fastCount) {
+        // изменилось число тренировок — перерисуем (черновик сохранится)
+        renderWorkout();
+        return;
+      }
+      const freshHints = getCombinedHints(template.week_type);
+      applyHintsToDOM(view, template, freshHints);
+    } catch(e) {}
+  })();
 }
 
 // ==== ИСТОРИЯ ====
+function detailKeyFor(workoutId) { return 'detail_' + state.user.id + '_' + workoutId; }
+
 async function renderHistory() {
+  const token = ++state.viewToken;
   const view = $('#view');
-  let workouts = lcGet('history_' + state.user.id, []);
-  // мгновенный рендер из кэша
-  drawHistory(workouts);
-  try {
-    const { data, error } = await withTimeout(
-      supabase.from('workouts').select('id, date, week_type, completed, created_at')
-        .order('created_at', { ascending: false }).limit(50), 2500);
-    if (error) throw error;
-    workouts = data || [];
-    lcSet('history_' + state.user.id, workouts);
-    if (state.currentTab === 'history') drawHistory(workouts);
-  } catch(e) {}
+  const histKey = 'history_' + state.user.id;
+  let workouts = lcGet(histKey, []);
 
   function drawHistory(list) {
+    if (state.viewToken !== token) return;
     const pending = getPendingWorkouts();
     let html = '';
     if (pending.length) html += `<div class="pending-banner">🔄 ${pending.length} тренировк(и) ждёт синхронизации</div>`;
@@ -814,9 +949,24 @@ async function renderHistory() {
       };
     });
   }
+
+  drawHistory(workouts);
+
+  if (navigator.onLine) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('workouts').select('id, date, week_type, completed, created_at')
+          .order('created_at', { ascending: false }).limit(50), 8000);
+      if (error) throw error;
+      workouts = data || [];
+      lcSet(histKey, workouts);
+      if (state.viewToken === token && state.currentTab === 'history') drawHistory(workouts);
+    } catch(e) {}
+  }
 }
 
 function renderPendingWorkoutDetail(idx) {
+  const token = ++state.viewToken;
   const view = $('#view');
   const pending = getPendingWorkouts();
   const item = pending[idx];
@@ -839,50 +989,80 @@ function renderPendingWorkoutDetail(idx) {
   $('#back-btn').onclick = () => showTab('history');
 }
 
-async function renderWorkoutDetail(workoutId) {
+function drawWorkoutDetail(workout, sets, notice) {
   const view = $('#view');
-  view.innerHTML = '<div class="empty">Загрузка...</div>';
-  try {
-    const { data: workout, error } = await withTimeout(
-      supabase.from('workouts').select('*').eq('id', workoutId).single(), 2500);
-    if (error) throw error;
-    const { data: sets } = await withTimeout(
-      supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number'), 2500);
-    const byMuscle = {};
-    for (const s of sets || []) (byMuscle[s.muscle_group] ||= []).push(s);
-    let html = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button>
-      <div class="card">
-        <h2>${new Date(workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
-        <span class="week-badge week-${workout.week_type}">${WEEK_NAMES[workout.week_type]}</span>
-      </div>`;
-    for (const [muscle, list] of Object.entries(byMuscle)) {
-      html += `<div class="block">
-        <h3>${GROUP_NAMES[muscle] || muscle} — ${list[0].exercise}</h3>
-        ${list.map(s => `<div style="padding:0.3rem 0;">Подход ${s.set_number}: ${s.reps ?? '—'} повт × ${s.weight_kg ?? '—'} кг</div>`).join('')}
-      </div>`;
+  const byMuscle = {};
+  for (const s of sets || []) (byMuscle[s.muscle_group] ||= []).push(s);
+
+  let html = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button>`;
+  if (notice) html += `<div class="notice">${notice}</div>`;
+  html += `<div class="card">
+      <h2>${new Date(workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
+      <span class="week-badge week-${workout.week_type}">${WEEK_NAMES[workout.week_type]}</span>
+    </div>`;
+  for (const [muscle, list] of Object.entries(byMuscle)) {
+    html += `<div class="block">
+      <h3>${GROUP_NAMES[muscle] || muscle} — ${list[0].exercise}</h3>
+      ${list.map(s => `<div style="padding:0.3rem 0;">Подход ${s.set_number}: ${s.reps ?? '—'} повт × ${s.weight_kg ?? '—'} кг</div>`).join('')}
+    </div>`;
+  }
+  view.innerHTML = html;
+  $('#back-btn').onclick = () => showTab('history');
+}
+
+async function renderWorkoutDetail(workoutId) {
+  const token = ++state.viewToken;
+  const view = $('#view');
+  const dKey = detailKeyFor(workoutId);
+  const cached = lcGet(dKey, null);
+
+  if (cached && cached.workout) {
+    drawWorkoutDetail(cached.workout, cached.sets || []);
+  } else {
+    view.innerHTML = '<div class="empty">Загрузка...</div>';
+  }
+
+  if (!navigator.onLine) {
+    if (!cached) {
+      view.innerHTML = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button><div class="empty">Нет соединения — откройте этот раздел, когда появится интернет</div>`;
+      $('#back-btn').onclick = () => showTab('history');
     }
-    view.innerHTML = html;
-    $('#back-btn').onclick = () => showTab('history');
-  } catch (e) {
-    view.innerHTML = '<div class="empty">Нет соединения — откройте этот раздел, когда появится интернет</div>';
+    return;
+  }
+
+  try {
+    const [wRes, sRes] = await Promise.all([
+      withTimeout(supabase.from('workouts').select('*').eq('id', workoutId).single(), 10000),
+      withTimeout(supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number'), 10000)
+    ]);
+    if (wRes.error) throw wRes.error;
+    const workout = wRes.data;
+    const sets = sRes.data || [];
+    lcSet(dKey, { workout, sets, updatedAt: Date.now() });
+    if (state.viewToken === token) {
+      drawWorkoutDetail(workout, sets);
+    }
+  } catch(e) {
+    if (state.viewToken === token) {
+      if (cached && cached.workout) {
+        drawWorkoutDetail(cached.workout, cached.sets || [], 'Не удалось обновить с сервера — показаны сохранённые данные');
+      } else {
+        view.innerHTML = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button><div class="empty">Не удалось загрузить тренировку. Проверьте интернет и попробуйте ещё раз.</div>`;
+        $('#back-btn').onclick = () => showTab('history');
+      }
+    }
   }
 }
 
 // ==== ЗАМЕРЫ ====
 async function renderMeasurements() {
+  const token = ++state.viewToken;
   const view = $('#view');
-  let list = lcGet('measurements_' + state.user.id, []);
-  drawMeasurements(list);
-  try {
-    const { data, error } = await withTimeout(
-      supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50), 2500);
-    if (error) throw error;
-    list = data || [];
-    lcSet('measurements_' + state.user.id, list);
-    if (state.currentTab === 'measurements') drawMeasurements(list);
-  } catch(e) {}
+  const cacheKey = 'measurements_' + state.user.id;
+  let list = lcGet(cacheKey, []);
 
-  function drawMeasurements(arr) {
+  function draw(arr) {
+    if (state.viewToken !== token) return;
     const fmt = (m) => [
       m.weight_kg && `Вес: ${m.weight_kg}`, m.chest_cm && `Грудь: ${m.chest_cm}`,
       m.waist_cm && `Талия: ${m.waist_cm}`, m.arms_cm && `Бицепс: ${m.arms_cm}`,
@@ -923,7 +1103,7 @@ async function renderMeasurements() {
       };
       try {
         if (!navigator.onLine) throw new Error('offline');
-        const { error } = await withTimeout(supabase.from('measurements').insert(payload), 3000);
+        const { error } = await withTimeout(supabase.from('measurements').insert(payload), 6000);
         if (error) throw error;
       } catch (e) {
         addPending({ type: 'measurement', measurement: payload });
@@ -932,23 +1112,29 @@ async function renderMeasurements() {
       renderMeasurements();
     };
   }
+
+  draw(list);
+  if (navigator.onLine) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50), 8000);
+      if (error) throw error;
+      list = data || [];
+      lcSet(cacheKey, list);
+      if (state.viewToken === token) draw(list);
+    } catch(e) {}
+  }
 }
 
 // ==== 1ПМ ====
 async function renderORM() {
+  const token = ++state.viewToken;
   const view = $('#view');
-  let list = lcGet('orm_' + state.user.id, []);
-  drawORM(list);
-  try {
-    const { data, error } = await withTimeout(
-      supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100), 2500);
-    if (error) throw error;
-    list = data || [];
-    lcSet('orm_' + state.user.id, list);
-    if (state.currentTab === 'orm') drawORM(list);
-  } catch(e) {}
+  const cacheKey = 'orm_' + state.user.id;
+  let list = lcGet(cacheKey, []);
 
-  function drawORM(arr) {
+  function draw(arr) {
+    if (state.viewToken !== token) return;
     const byEx = {};
     for (const r of arr || []) (byEx[r.exercise] ||= []).push(r);
     const allExercises = [...new Set(Object.values(EXERCISES).flat())];
@@ -978,7 +1164,7 @@ async function renderORM() {
       const payload = { user_id: state.user.id, date: $('#orm-date').value, exercise: ex, weight_kg: w };
       try {
         if (!navigator.onLine) throw new Error('offline');
-        const { error } = await withTimeout(supabase.from('one_rep_max').insert(payload), 3000);
+        const { error } = await withTimeout(supabase.from('one_rep_max').insert(payload), 6000);
         if (error) throw error;
       } catch (e) {
         addPending({ type: 'orm', orm: payload });
@@ -986,6 +1172,18 @@ async function renderORM() {
       }
       renderORM();
     };
+  }
+
+  draw(list);
+  if (navigator.onLine) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100), 8000);
+      if (error) throw error;
+      list = data || [];
+      lcSet(cacheKey, list);
+      if (state.viewToken === token) draw(list);
+    } catch(e) {}
   }
 }
 
@@ -997,7 +1195,7 @@ async function resetCycleKeepHistory() {
   if (!confirm('Начать цикл сначала?\n\n• Прогресс цикла обнулится\n• История тренировок и веса ОСТАНУТСЯ\n• Замеры и 1ПМ не тронутся')) return;
   try {
     const raw = await getCompletedWorkoutCountRaw();
-    const { error } = await withTimeout(supabase.from('profiles').update({ cycle_offset: raw }).eq('id', state.user.id), 3000);
+    const { error } = await withTimeout(supabase.from('profiles').update({ cycle_offset: raw }).eq('id', state.user.id), 8000);
     if (error) throw error;
     state.profile = { ...state.profile, cycle_offset: raw };
     lcSet('profile_' + state.user.id, state.profile);
@@ -1011,22 +1209,29 @@ async function deleteAllWorkouts() {
   if (!confirm('⚠️ Стереть ВСЕ тренировки?\n\n• Удалит все тренировки и подходы\n• Замеры и 1ПМ НЕ тронутся\n• Действие необратимо')) return;
   try {
     const { data: workouts, error: qErr } = await withTimeout(
-      supabase.from('workouts').select('id').eq('user_id', state.user.id), 3000);
+      supabase.from('workouts').select('id').eq('user_id', state.user.id), 8000);
     if (qErr) throw qErr;
     if (workouts?.length) {
       const ids = workouts.map(w => w.id);
-      await withTimeout(supabase.from('sets').delete().in('workout_id', ids), 5000);
-      const { error: dErr } = await withTimeout(supabase.from('workouts').delete().eq('user_id', state.user.id), 5000);
+      await withTimeout(supabase.from('sets').delete().in('workout_id', ids), 10000);
+      const { error: dErr } = await withTimeout(supabase.from('workouts').delete().eq('user_id', state.user.id), 10000);
       if (dErr) throw dErr;
     }
-    await withTimeout(supabase.from('profiles').update({ cycle_offset: 0 }).eq('id', state.user.id), 3000);
+    await withTimeout(supabase.from('profiles').update({ cycle_offset: 0 }).eq('id', state.user.id), 8000);
     state.profile = { ...state.profile, cycle_offset: 0 };
     lcSet('profile_' + state.user.id, state.profile);
     state.workoutDraft = null;
+
+    // чистим локальные кэши (оставляем замеры и 1ПМ)
     try {
       const id = state.user.id;
+      const pendingClean = getPending().filter(p => p.type !== 'workout' && !(p.workout && p.sets));
+      setPending(pendingClean);
       Object.keys(localStorage).forEach(k => {
-        if (k.includes(id) && (k.startsWith('count_') || k.startsWith('lastex_') || k.startsWith('lastsets_') || k.startsWith('lastset_') || k.startsWith('recenttype_') || k.startsWith('history_') || k.startsWith('pending_') || k.startsWith('draft_'))) {
+        if (k.includes(id) && (
+          k.startsWith('count_') || k.startsWith('lastex_') || k.startsWith('hints_') ||
+          k.startsWith('history_') || k.startsWith('detail_') || k.startsWith('draft_')
+        )) {
           localStorage.removeItem(k);
         }
       });
@@ -1038,9 +1243,11 @@ async function deleteAllWorkouts() {
 
 // ==== ПРОФИЛЬ ====
 async function renderProfile() {
+  const token = ++state.viewToken;
   const view = $('#view');
   const p = state.profile;
   const completedCount = await getCompletedWorkoutCount();
+  if (state.viewToken !== token) return;
   const cycle = getCycle(p);
   const info = getCycleInfo(completedCount, p.days_per_week, cycle);
   let tempCycle = [...cycle];
@@ -1157,15 +1364,13 @@ async function renderProfile() {
     const value = isDefault ? null : tempCycle;
     if (!navigator.onLine) { alert('Нужен интернет для сохранения цикла'); return; }
     try {
-      const { error } = await withTimeout(supabase.from('profiles').update({ cycle_config: value }).eq('id', state.user.id), 3000);
+      const { error } = await withTimeout(supabase.from('profiles').update({ cycle_config: value }).eq('id', state.user.id), 8000);
       if (error) throw error;
       state.profile = { ...state.profile, cycle_config: value };
       lcSet('profile_' + state.user.id, state.profile);
       alert('Цикл сохранён');
       renderProfile();
-    } catch (e) {
-      alert('Ошибка: ' + (e?.message || e));
-    }
+    } catch (e) { alert('Ошибка: ' + (e?.message || e)); }
   };
 
   $('#p-save').onclick = async () => {
@@ -1181,7 +1386,7 @@ async function renderProfile() {
     lcSet('profile_' + state.user.id, newProfile);
     try {
       if (!navigator.onLine) throw new Error('offline');
-      const { error } = await withTimeout(supabase.from('profiles').update(upd).eq('id', state.user.id), 3000);
+      const { error } = await withTimeout(supabase.from('profiles').update(upd).eq('id', state.user.id), 8000);
       if (error) throw error;
       alert('Сохранено');
     } catch (e) { alert('Нет сети — сохранено локально'); }
