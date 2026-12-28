@@ -1,4 +1,4 @@
-const CACHE = 'workout-v2';
+const CACHE = 'workout-v3';
 const SHELL = [
   './',
   './index.html',
@@ -30,6 +30,7 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
+  // Запросы к Supabase — всегда напрямую в сеть, без кэша
   if (url.hostname.endsWith('.supabase.co')) return;
 
   if (req.destination === 'document') {
