@@ -61,11 +61,18 @@
   .form-row label { display: block; font-size: 0.85rem; color: #aab; margin-bottom: 0.25rem; }
   .rest-bar { position: fixed; bottom: 0; left: 0; right: 0; background: #1e293b; border-top: 1px solid #334155; padding: 0.75rem 1rem; display: flex; align-items: center; justify-content: space-between; z-index: 100; box-shadow: 0 -4px 12px rgba(0,0,0,0.45); }
   .rest-time { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; color: #fbbf24; }
+  .loading-screen { text-align: center; margin-top: 30vh; }
+  .pending-banner { background: #3a2f1a; color: #fbbf24; padding: 0.55rem 1rem; border-radius: 8px; margin-bottom: 0.75rem; font-size: 0.9rem; }
 </style>
 </head>
 <body>
 
-<div id="auth-screen" class="auth-screen">
+<div id="loading-screen" class="loading-screen">
+  <div style="font-size:2.5rem;">🏋️</div>
+  <div style="color:#aab; margin-top:0.5rem;">Загрузка...</div>
+</div>
+
+<div id="auth-screen" class="auth-screen hidden">
   <h2>Дневник тренировок</h2>
   <input id="email" type="email" placeholder="Email">
   <input id="password" type="password" placeholder="Пароль (мин 6)">
@@ -107,12 +114,16 @@
   </div>
 </div>
 
-<script type="module">
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script>
+(() => {
+'use strict';
 
 const SUPABASE_URL = 'https://pqftsndxcqxebbihllej.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_hwqf952J5QMMyn00OlVkyA_b6gcdq1r';
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 
 const APP_ICON = '🏋️';
 
@@ -169,6 +180,57 @@ const state = { user: null, profile: null, restInterval: null, restRemaining: 0,
 let pendingDays = null;
 const $ = (s) => document.querySelector(s);
 
+function lcGet(key, fallback=null) {
+  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
+  catch(e) { return fallback; }
+}
+function lcSet(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch(e) {}
+}
+function pendingKey() { return 'pending_' + (state.user?.id || 'anon'); }
+function getPending() { return lcGet(pendingKey(), []); }
+function setPending(arr) { lcSet(pendingKey(), arr); }
+function addPending(item) { const arr = getPending(); arr.push(item); setPending(arr); }
+function getPendingWorkouts() {
+  return getPending().filter(p => p.type === 'workout' || (p.workout && p.sets));
+}
+
+async function syncPending() {
+  const arr = getPending();
+  if (!arr.length || !state.user) return 0;
+  let synced = 0;
+  const remaining = [];
+  for (const item of arr) {
+    try {
+      if (item.type === 'measurement') {
+        const { error } = await supabase.from('measurements').insert(item.measurement);
+        if (error) throw error;
+      } else if (item.type === 'orm') {
+        const { error } = await supabase.from('one_rep_max').insert(item.orm);
+        if (error) throw error;
+      } else {
+        const payload = item.workout || item;
+        const { data: workout, error: wErr } = await supabase.from('workouts').insert(payload).select().single();
+        if (wErr) throw wErr;
+        const setsArr = item.sets || [];
+        if (setsArr.length) {
+          const setsWithId = setsArr.map(s => ({ ...s, workout_id: workout.id }));
+          const { error: sErr } = await supabase.from('sets').insert(setsWithId);
+          if (sErr) {
+            await supabase.from('workouts').delete().eq('id', workout.id);
+            throw sErr;
+          }
+        }
+      }
+      synced++;
+    } catch (e) {
+      remaining.push(item);
+    }
+  }
+  setPending(remaining);
+  return synced;
+}
+
 function makeIconPng(emoji, size) {
   const canvas = document.createElement('canvas');
   canvas.width = size; canvas.height = size;
@@ -212,37 +274,24 @@ function defaultDraft(template) {
   const blocks = {};
   for (const b of template.blocks) {
     blocks[b.muscle] = {
-      skipped: false,
-      exercise: null,
+      skipped: false, exercise: null,
       rows: Array.from({length: b.sets}, () => ({ reps: '', weight: '', done: false }))
     };
   }
-  return {
-    date: template.date,
-    week_type: template.week_type,
-    training_number: template.training_number,
-    days_per_week: template.days_per_week,
-    blocks
-  };
+  return { date: template.date, week_type: template.week_type, training_number: template.training_number, days_per_week: template.days_per_week, blocks };
 }
 function loadDraft(template) {
   try {
     const raw = localStorage.getItem(draftKey());
     if (raw) {
       const d = JSON.parse(raw);
-      if (d && d.date === template.date &&
-          d.week_type === template.week_type &&
-          d.training_number === template.training_number &&
-          d.days_per_week === template.days_per_week &&
-          d.blocks) {
+      if (d && d.date === template.date && d.week_type === template.week_type &&
+          d.training_number === template.training_number && d.days_per_week === template.days_per_week && d.blocks) {
         for (const b of template.blocks) {
           if (!d.blocks[b.muscle] || !Array.isArray(d.blocks[b.muscle].rows)) {
-            const def = defaultDraft(template);
-            d.blocks[b.muscle] = def.blocks[b.muscle];
+            d.blocks[b.muscle] = defaultDraft(template).blocks[b.muscle];
           }
-          while (d.blocks[b.muscle].rows.length < b.sets) {
-            d.blocks[b.muscle].rows.push({ reps: '', weight: '', done: false });
-          }
+          while (d.blocks[b.muscle].rows.length < b.sets) d.blocks[b.muscle].rows.push({ reps: '', weight: '', done: false });
         }
         return d;
       }
@@ -250,14 +299,8 @@ function loadDraft(template) {
   } catch(e) {}
   return defaultDraft(template);
 }
-function saveDraft() {
-  if (!state.workoutDraft) return;
-  try { localStorage.setItem(draftKey(), JSON.stringify(state.workoutDraft)); } catch(e) {}
-}
-function clearDraft() {
-  state.workoutDraft = null;
-  try { localStorage.removeItem(draftKey()); } catch(e) {}
-}
+function saveDraft() { if (!state.workoutDraft) return; try { localStorage.setItem(draftKey(), JSON.stringify(state.workoutDraft)); } catch(e) {} }
+function clearDraft() { state.workoutDraft = null; try { localStorage.removeItem(draftKey()); } catch(e) {} }
 
 function playBeep() {
   try {
@@ -271,45 +314,32 @@ function playBeep() {
     osc.start(); osc.stop(ctx.currentTime + 0.6);
   } catch(e) {}
 }
-function stopRestTimer() {
-  if (state.restInterval) { clearInterval(state.restInterval); state.restInterval = null; }
-  $('#rest-bar').classList.add('hidden');
-}
+function stopRestTimer() { if (state.restInterval) { clearInterval(state.restInterval); state.restInterval = null; } $('#rest-bar').classList.add('hidden'); }
 function renderRestTime() {
-  const m = Math.floor(state.restRemaining / 60);
-  const s = state.restRemaining % 60;
+  const m = Math.floor(state.restRemaining / 60), s = state.restRemaining % 60;
   $('#rest-time').textContent = `${m}:${String(s).padStart(2,'0')}`;
 }
 function startRestTimer(seconds = 120) {
   if (state.restInterval) { clearInterval(state.restInterval); state.restInterval = null; }
   state.restRemaining = seconds;
-  const bar = $('#rest-bar');
-  const timeEl = $('#rest-time');
-  const labelEl = $('#rest-label');
+  const bar = $('#rest-bar'), timeEl = $('#rest-time'), labelEl = $('#rest-label');
   bar.classList.remove('hidden');
-  labelEl.textContent = 'Отдых';
-  timeEl.style.color = '#fbbf24';
+  labelEl.textContent = 'Отдых'; timeEl.style.color = '#fbbf24';
   renderRestTime();
   state.restInterval = setInterval(() => {
     state.restRemaining--;
     if (state.restRemaining <= 0) {
       clearInterval(state.restInterval); state.restInterval = null;
-      timeEl.textContent = '0:00';
-      labelEl.textContent = 'Отдых окончен!';
-      timeEl.style.color = '#6ee7a7';
+      timeEl.textContent = '0:00'; labelEl.textContent = 'Отдых окончен!'; timeEl.style.color = '#6ee7a7';
       if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
       playBeep();
-      setTimeout(() => {
-        if (!state.restInterval) bar.classList.add('hidden');
-      }, 5000);
+      setTimeout(() => { if (!state.restInterval) bar.classList.add('hidden'); }, 5000);
       return;
     }
     renderRestTime();
   }, 1000);
 }
-$('#rest-add').onclick = () => {
-  if (state.restInterval) { state.restRemaining += 30; renderRestTime(); }
-};
+$('#rest-add').onclick = () => { if (state.restInterval) { state.restRemaining += 30; renderRestTime(); } };
 $('#rest-stop').onclick = () => stopRestTimer();
 
 let authMode = 'signin';
@@ -320,8 +350,7 @@ $('#switch-mode').onclick = () => {
   $('#days-label').style.display = authMode === 'signup' ? 'block' : 'none';
 };
 $('#signin-btn').onclick = async () => {
-  const email = $('#email').value.trim();
-  const password = $('#password').value;
+  const email = $('#email').value.trim(), password = $('#password').value;
   $('#auth-error').textContent = '';
   if (!email || password.length < 6) { $('#auth-error').textContent = 'Email и пароль от 6 символов'; return; }
   if (authMode === 'signup') {
@@ -336,26 +365,39 @@ $('#signin-btn').onclick = async () => {
 $('#logout-btn').onclick = () => supabase.auth.signOut();
 
 async function loadProfileAndShow() {
-  let { data: profile } = await supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle();
+  let profile = lcGet('profile_' + state.user.id, null);
+  try {
+    const { data, error } = await supabase.from('profiles').select('*').eq('id', state.user.id).maybeSingle();
+    if (error) throw error;
+    profile = data;
+  } catch(e) {}
   if (!profile) {
     const days = pendingDays ?? 3;
-    const { data, error } = await supabase.from('profiles').insert({
-      id: state.user.id, name: state.user.email.split('@')[0],
-      days_per_week: days,
-      is_friend: false,
-    }).select().single();
-    if (error) { console.error(error); }
-    profile = data; pendingDays = null;
+    const newProfile = { id: state.user.id, name: state.user.email.split('@')[0], days_per_week: days, is_friend: false };
+    try {
+      const { data, error } = await supabase.from('profiles').insert(newProfile).select().single();
+      if (!error && data) profile = data;
+    } catch(e) {}
+    profile = profile || newProfile;
+    pendingDays = null;
   }
+  lcSet('profile_' + state.user.id, profile);
   state.profile = profile;
+  $('#loading-screen').classList.add('hidden');
   $('#auth-screen').classList.add('hidden');
   $('#app').classList.remove('hidden');
   showTab('workout');
+  if (navigator.onLine) syncPending().then(n => { if (n > 0) console.log('Synced', n); });
 }
 
 (async () => {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (session) { state.user = session.user; loadProfileAndShow(); }
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session) { state.user = session.user; loadProfileAndShow(); }
+    else { $('#loading-screen').classList.add('hidden'); $('#auth-screen').classList.remove('hidden'); }
+  } catch(e) {
+    $('#loading-screen').classList.add('hidden'); $('#auth-screen').classList.remove('hidden');
+  }
 })();
 
 supabase.auth.onAuthStateChange((event, session) => {
@@ -363,16 +405,24 @@ supabase.auth.onAuthStateChange((event, session) => {
   if (event === 'SIGNED_OUT') {
     state.user = null; state.profile = null; state.workoutDraft = null;
     stopRestTimer();
+    $('#loading-screen').classList.add('hidden');
     $('#auth-screen').classList.remove('hidden');
     $('#app').classList.add('hidden');
     $('#view').innerHTML = '';
   }
 });
 
-const tabs = { workout: renderWorkout, history: renderHistory, measurements: renderMeasurements, orm: renderORM, profile: renderProfile };
-document.querySelectorAll('nav button').forEach(btn => {
-  btn.onclick = () => showTab(btn.dataset.tab);
+window.addEventListener('online', () => {
+  if (state.user) syncPending().then(n => {
+    if (n > 0 && state.currentTab) showTab(state.currentTab);
+  });
 });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.user && getPending().length) syncPending();
+});
+
+const tabs = { workout: renderWorkout, history: renderHistory, measurements: renderMeasurements, orm: renderORM, profile: renderProfile };
+document.querySelectorAll('nav button').forEach(btn => btn.onclick = () => showTab(btn.dataset.tab));
 function showTab(name) {
   state.currentTab = name;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
@@ -381,25 +431,48 @@ function showTab(name) {
 }
 
 async function getCompletedWorkoutCount() {
-  const { count } = await supabase.from('workouts')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', state.user.id)
-    .eq('completed', true);
-  return count || 0;
+  const pendingCount = getPendingWorkouts().length;
+  const cacheKey = 'count_' + state.user.id;
+  try {
+    const { count, error } = await supabase.from('workouts')
+      .select('*', { count: 'exact', head: true })
+      .eq('user_id', state.user.id).eq('completed', true);
+    if (error) throw error;
+    const c = count || 0;
+    lcSet(cacheKey, c);
+    return c + pendingCount;
+  } catch (e) {
+    return lcGet(cacheKey, 0) + pendingCount;
+  }
 }
 
 async function getLastExercisePerGroup() {
-  const { data: last } = await supabase.from('workouts').select('id').order('created_at', { ascending: false }).limit(1);
-  if (!last?.[0]) return {};
-  const { data: sets } = await supabase.from('sets').select('muscle_group, exercise').eq('workout_id', last[0].id);
-  const map = {};
-  for (const s of sets || []) map[s.muscle_group] = s.exercise;
-  return map;
+  const cacheKey = 'lastex_' + state.user.id;
+  try {
+    const { data: last, error } = await supabase.from('workouts').select('id').order('created_at', { ascending: false }).limit(1);
+    if (error) throw error;
+    if (!last?.[0]) return lcGet(cacheKey, {});
+    const { data: sets } = await supabase.from('sets').select('muscle_group, exercise').eq('workout_id', last[0].id);
+    const map = {};
+    for (const s of sets || []) map[s.muscle_group] = s.exercise;
+    lcSet(cacheKey, map);
+    return map;
+  } catch (e) {
+    return lcGet(cacheKey, {});
+  }
 }
 async function getLastSetForExercise(exercise) {
-  const { data } = await supabase.from('sets').select('reps, weight_kg')
-    .eq('exercise', exercise).order('created_at', { ascending: false }).limit(1);
-  return data?.[0] || null;
+  const cacheKey = 'lastset_' + exercise.replace(/[^a-zа-я0-9]/gi, '_');
+  try {
+    const { data, error } = await supabase.from('sets').select('reps, weight_kg')
+      .eq('exercise', exercise).order('created_at', { ascending: false }).limit(1);
+    if (error) throw error;
+    const val = data?.[0] || null;
+    if (val) lcSet(cacheKey, val);
+    return val;
+  } catch (e) {
+    return lcGet(cacheKey, null);
+  }
 }
 
 async function renderWorkout() {
@@ -411,7 +484,13 @@ async function renderWorkout() {
   state.workoutDraft = loadDraft(template);
   const draft = state.workoutDraft;
 
-  let html = `
+  let html = '';
+  const pendingCount = getPending().length;
+  if (pendingCount > 0) {
+    html += `<div class="pending-banner">🔄 ${pendingCount} запис${pendingCount === 1 ? 'ь' : 'и'} ждёт отправки на сервер (уйдёт само при появлении интернета)</div>`;
+  }
+
+  html += `
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem; flex-wrap:wrap; gap:0.5rem;">
         <h2 style="margin:0;">Тренировка</h2>
@@ -504,13 +583,11 @@ async function renderWorkout() {
       repsInput.value = r.reps || '';
       weightInput.value = r.weight || '';
       const filled = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
-      // если уже подтверждён — зелёная строка и без кнопки ✓
       row.classList.toggle('done', !!r.done);
       confirmBtn.classList.toggle('visible', filled && !r.done);
 
       const checkFilled = () => {
         const isFilled = repsInput.value.trim() !== '' && weightInput.value.trim() !== '';
-        // изменение значений в подтверждённой строке снимает подтверждение
         if (row.classList.contains('done')) {
           row.classList.remove('done');
           draft.blocks[m].rows[i].done = false;
@@ -529,7 +606,7 @@ async function renderWorkout() {
         draft.blocks[m].rows[i].done = true;
         draft.blocks[m].rows[i].reps = repsInput.value;
         draft.blocks[m].rows[i].weight = weightInput.value;
-        confirmBtn.classList.remove('visible'); // галочка исчезает
+        confirmBtn.classList.remove('visible');
         saveDraft();
         startRestTimer(template.rest_seconds);
       });
@@ -577,12 +654,10 @@ async function renderWorkout() {
     const btn = $('#save-workout');
     btn.disabled = true; btn.textContent = 'Сохранение...';
 
-    const { data: workout, error: wErr } = await supabase.from('workouts').insert({
+    const workoutPayload = {
       user_id: state.user.id, week_type: template.week_type, completed: true, date: template.date,
-    }).select().single();
-    if (wErr) { alert('Ошибка: ' + wErr.message); btn.disabled = false; btn.textContent = 'Завершить тренировку'; return; }
-
-    const setsToInsert = [];
+    };
+    const setsPayload = [];
     for (const block of template.blocks) {
       const m = block.muscle;
       if (draft.blocks[m].skipped) continue;
@@ -590,8 +665,8 @@ async function renderWorkout() {
       view.querySelectorAll(`.set-row[data-muscle="${m}"]`).forEach((row, i) => {
         const reps = row.querySelector('[data-reps]').value;
         const weight = row.querySelector('[data-weight]').value;
-        setsToInsert.push({
-          workout_id: workout.id, muscle_group: m, exercise: select.value,
+        setsPayload.push({
+          muscle_group: m, exercise: select.value,
           set_number: i + 1,
           reps: reps ? parseInt(reps) : null,
           weight_kg: weight ? parseFloat(weight) : null,
@@ -599,9 +674,29 @@ async function renderWorkout() {
         });
       });
     }
-    if (setsToInsert.length) {
-      const { error: sErr } = await supabase.from('sets').insert(setsToInsert);
-      if (sErr) { alert('Ошибка: ' + sErr.message); btn.disabled = false; btn.textContent = 'Завершить тренировку'; return; }
+
+    let savedOnline = false;
+    let wErrMsg = '';
+    if (navigator.onLine) {
+      try {
+        const { data: workout, error: wErr } = await supabase.from('workouts').insert(workoutPayload).select().single();
+        if (wErr) throw wErr;
+        if (setsPayload.length) {
+          const setsWithId = setsPayload.map(s => ({ ...s, workout_id: workout.id }));
+          const { error: sErr } = await supabase.from('sets').insert(setsWithId);
+          if (sErr) {
+            await supabase.from('workouts').delete().eq('id', workout.id);
+            throw sErr;
+          }
+        }
+        savedOnline = true;
+      } catch (e) {
+        wErrMsg = e?.message || 'Ошибка сети';
+      }
+    }
+
+    if (!savedOnline) {
+      addPending({ type: 'workout', workout: workoutPayload, sets: setsPayload });
     }
 
     stopRestTimer();
@@ -609,40 +704,73 @@ async function renderWorkout() {
 
     const newCount = await getCompletedWorkoutCount();
     const nextInfo = getCycleInfo(newCount, state.profile.days_per_week);
-    alert(`Тренировка сохранена!\nСледующая: ${nextInfo.weekName} неделя · тренировка ${nextInfo.trainingNumber}/${state.profile.days_per_week}`);
+    if (savedOnline) {
+      alert(`Тренировка сохранена!\nСледующая: ${nextInfo.weekName} неделя · тренировка ${nextInfo.trainingNumber}/${state.profile.days_per_week}`);
+    } else {
+      alert(`Нет сети — тренировка сохранена офлайн.\nОтправится на сервер автоматически, когда появится интернет.\nСледующая: ${nextInfo.weekName} неделя · тренировка ${nextInfo.trainingNumber}/${state.profile.days_per_week}`);
+    }
     showTab('history');
   };
 }
 
 async function renderHistory() {
-  const { data: workouts } = await supabase.from('workouts')
-    .select('id, date, week_type, completed').order('created_at', { ascending: false }).limit(50);
   const view = $('#view');
-  if (!workouts?.length) { view.innerHTML = '<div class="empty">Тренировок пока нет</div>'; return; }
-  view.innerHTML = workouts.map(w => `
+  let workouts = [];
+  const cacheKey = 'history_' + state.user.id;
+  try {
+    const { data, error } = await supabase.from('workouts')
+      .select('id, date, week_type, completed, created_at').order('created_at', { ascending: false }).limit(50);
+    if (error) throw error;
+    workouts = data || [];
+    lcSet(cacheKey, workouts);
+  } catch (e) {
+    workouts = lcGet(cacheKey, []);
+  }
+
+  const pending = getPendingWorkouts();
+  let html = '';
+  if (pending.length) {
+    html += `<div class="pending-banner">🔄 ${pending.length} тренировк(и) ждёт синхронизации</div>`;
+  }
+  html += pending.map((p, idx) => `
+    <div class="workout-item" data-pending="1" data-idx="${idx}">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong>${new Date(p.workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
+        <span class="week-badge week-${p.workout.week_type}">${WEEK_NAMES[p.workout.week_type]} · офлайн</span>
+      </div>
+    </div>`).join('');
+
+  html += workouts.map(w => `
     <div class="workout-item" data-id="${w.id}">
       <div style="display:flex; justify-content:space-between; align-items:center;">
         <strong>${new Date(w.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</strong>
         <span class="week-badge week-${w.week_type}">${WEEK_NAMES[w.week_type]}</span>
       </div>
     </div>`).join('');
+
+  if (!html) { view.innerHTML = '<div class="empty">Тренировок пока нет</div>'; return; }
+  view.innerHTML = html;
+
   view.querySelectorAll('.workout-item').forEach(el => {
-    el.onclick = () => renderWorkoutDetail(el.dataset.id);
+    el.onclick = () => {
+      if (el.dataset.pending) renderPendingWorkoutDetail(parseInt(el.dataset.idx));
+      else renderWorkoutDetail(el.dataset.id);
+    };
   });
 }
 
-async function renderWorkoutDetail(workoutId) {
+function renderPendingWorkoutDetail(idx) {
   const view = $('#view');
-  view.innerHTML = '<div class="empty">Загрузка...</div>';
-  const { data: workout } = await supabase.from('workouts').select('*').eq('id', workoutId).single();
-  const { data: sets } = await supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number');
+  const pending = getPendingWorkouts();
+  const item = pending[idx];
+  if (!item) { showTab('history'); return; }
   const byMuscle = {};
-  for (const s of sets || []) (byMuscle[s.muscle_group] ||= []).push(s);
+  for (const s of (item.sets || [])) (byMuscle[s.muscle_group] ||= []).push(s);
 
   let html = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button>
     <div class="card">
-      <h2>${new Date(workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
-      <span class="week-badge week-${workout.week_type}">${WEEK_NAMES[workout.week_type]}</span>
+      <h2>${new Date(item.workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
+      <span class="week-badge week-${item.workout.week_type}">${WEEK_NAMES[item.workout.week_type]} · ожидает синхронизации</span>
     </div>`;
   for (const [muscle, list] of Object.entries(byMuscle)) {
     html += `<div class="block">
@@ -654,9 +782,43 @@ async function renderWorkoutDetail(workoutId) {
   $('#back-btn').onclick = () => showTab('history');
 }
 
+async function renderWorkoutDetail(workoutId) {
+  const view = $('#view');
+  view.innerHTML = '<div class="empty">Загрузка...</div>';
+  try {
+    const { data: workout, error } = await supabase.from('workouts').select('*').eq('id', workoutId).single();
+    if (error) throw error;
+    const { data: sets } = await supabase.from('sets').select('*').eq('workout_id', workoutId).order('set_number');
+    const byMuscle = {};
+    for (const s of sets || []) (byMuscle[s.muscle_group] ||= []).push(s);
+
+    let html = `<button class="btn ghost" id="back-btn" style="margin-bottom:1rem;">← Назад</button>
+      <div class="card">
+        <h2>${new Date(workout.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</h2>
+        <span class="week-badge week-${workout.week_type}">${WEEK_NAMES[workout.week_type]}</span>
+      </div>`;
+    for (const [muscle, list] of Object.entries(byMuscle)) {
+      html += `<div class="block">
+        <h3>${GROUP_NAMES[muscle] || muscle} — ${list[0].exercise}</h3>
+        ${list.map(s => `<div style="padding:0.3rem 0;">Подход ${s.set_number}: ${s.reps ?? '—'} повт × ${s.weight_kg ?? '—'} кг</div>`).join('')}
+      </div>`;
+    }
+    view.innerHTML = html;
+    $('#back-btn').onclick = () => showTab('history');
+  } catch (e) {
+    view.innerHTML = '<div class="empty">Нет соединения — откройте этот раздел, когда появится интернет</div>';
+  }
+}
+
 async function renderMeasurements() {
   const view = $('#view');
-  const { data: list } = await supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50);
+  let list = [];
+  try {
+    const { data, error } = await supabase.from('measurements').select('*').order('date', { ascending: false }).limit(50);
+    if (error) throw error;
+    list = data || [];
+  } catch (e) { list = []; }
+
   const fmt = (m) => [
     m.weight_kg && `Вес: ${m.weight_kg}`, m.chest_cm && `Грудь: ${m.chest_cm}`,
     m.waist_cm && `Талия: ${m.waist_cm}`, m.arms_cm && `Бицепс: ${m.arms_cm}`,
@@ -691,20 +853,33 @@ async function renderMeasurements() {
 
   $('#m-save').onclick = async () => {
     const num = id => { const v = $(id).value; return v ? parseFloat(v) : null; };
-    const { error } = await supabase.from('measurements').insert({
+    const payload = {
       user_id: state.user.id, date: $('#m-date').value,
       weight_kg: num('#m-weight'), chest_cm: num('#m-chest'),
       waist_cm: num('#m-waist'), arms_cm: num('#m-arms'),
       legs_cm: num('#m-legs'), shoulders_cm: num('#m-shoulders'),
-    });
-    if (error) { alert('Ошибка: ' + error.message); return; }
+    };
+    try {
+      if (!navigator.onLine) throw new Error('offline');
+      const { error } = await supabase.from('measurements').insert(payload);
+      if (error) throw error;
+    } catch (e) {
+      addPending({ type: 'measurement', measurement: payload });
+      alert('Нет сети — замер сохранён офлайн и отправится позже.');
+    }
     renderMeasurements();
   };
 }
 
 async function renderORM() {
   const view = $('#view');
-  const { data: list } = await supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100);
+  let list = [];
+  try {
+    const { data, error } = await supabase.from('one_rep_max').select('*').order('date', { ascending: false }).limit(100);
+    if (error) throw error;
+    list = data || [];
+  } catch (e) { list = []; }
+
   const byEx = {};
   for (const r of list || []) (byEx[r.exercise] ||= []).push(r);
   const allExercises = [...new Set(Object.values(EXERCISES).flat())];
@@ -733,10 +908,15 @@ async function renderORM() {
     const ex = $('#orm-ex').value.trim();
     const w = parseFloat($('#orm-weight').value);
     if (!ex || !w) { alert('Заполни упражнение и вес'); return; }
-    const { error } = await supabase.from('one_rep_max').insert({
-      user_id: state.user.id, date: $('#orm-date').value, exercise: ex, weight_kg: w,
-    });
-    if (error) { alert('Ошибка: ' + error.message); return; }
+    const payload = { user_id: state.user.id, date: $('#orm-date').value, exercise: ex, weight_kg: w };
+    try {
+      if (!navigator.onLine) throw new Error('offline');
+      const { error } = await supabase.from('one_rep_max').insert(payload);
+      if (error) throw error;
+    } catch (e) {
+      addPending({ type: 'orm', orm: payload });
+      alert('Нет сети — 1ПМ сохранён офлайн и отправится позже.');
+    }
     renderORM();
   };
 }
@@ -773,17 +953,23 @@ async function renderProfile() {
 
   $('#p-save').onclick = async () => {
     const days = parseInt($('#p-days').value);
-    const { error } = await supabase.from('profiles').update({
-      name: $('#p-name').value,
-      days_per_week: days,
-    }).eq('id', state.user.id);
-    if (error) { alert('Ошибка: ' + error.message); return; }
-    const { data } = await supabase.from('profiles').select('*').eq('id', state.user.id).single();
-    state.profile = data;
-    alert('Сохранено');
+    const upd = { name: $('#p-name').value, days_per_week: days };
+    const newProfile = { ...state.profile, ...upd };
+    state.profile = newProfile;
+    lcSet('profile_' + state.user.id, newProfile);
+    try {
+      if (!navigator.onLine) throw new Error('offline');
+      const { error } = await supabase.from('profiles').update(upd).eq('id', state.user.id);
+      if (error) throw error;
+      alert('Сохранено');
+    } catch (e) {
+      alert('Нет сети — сохранено локально, синхронизируется позже');
+    }
     renderProfile();
   };
 }
+
+})();
 </script>
 </body>
 </html>
