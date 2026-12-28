@@ -95,7 +95,6 @@
 <div id="app" class="hidden">
   <header>
     <h1>Дневник тренировок</h1>
-    <button class="btn ghost" id="logout-btn" style="padding:0.4rem 0.7rem; font-size:0.85rem;">Выйти</button>
   </header>
   <nav>
     <button data-tab="workout" class="active">Тренировка</button>
@@ -382,7 +381,6 @@ $('#signin-btn').onclick = async () => {
     if (error) $('#auth-error').textContent = error.message;
   }
 };
-$('#logout-btn').onclick = () => supabase.auth.signOut();
 
 async function loadProfileAndShow() {
   let profile = lcGet('profile_' + state.user.id, null);
@@ -1095,6 +1093,15 @@ async function renderProfile() {
       <div style="font-size:0.75rem; color:#8a92a0;">
         Удалит всю историю тренировок и подходов. Начать с чистого листа. Замеры и 1ПМ не тронутся.
       </div>
+    </div>
+
+    <div class="card">
+      <button class="btn ghost" id="logout-btn" style="width:100%; color:#ef4444; border-color:#3a1a1a;">
+        Выйти из аккаунта
+      </button>
+      <div style="font-size:0.75rem; color:#8a92a0; margin-top:0.4rem; text-align:center;">
+        Данные не удаляются. Понадобится снова ввести email и пароль.
+      </div>
     </div>`;
 
   function renderCycleEditor() {
@@ -1183,6 +1190,9 @@ async function renderProfile() {
 
   $('#reset-cycle').onclick = resetCycleKeepHistory;
   $('#delete-all-workouts').onclick = deleteAllWorkouts;
+  $('#logout-btn').onclick = () => {
+    if (confirm('Выйти из аккаунта?')) supabase.auth.signOut();
+  };
 }
 
 })();
